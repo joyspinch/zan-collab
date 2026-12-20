@@ -1,0 +1,184 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+
+namespace Zan.Collab;
+
+// 协同 WebSocket 线级 JSON 协议帧：支持 join / leave / op / ack / sync / snapshot / presence / error。
+public class CollabEnvelope {
+    public string type;
+    public string productId;
+    public string roomId;
+    public string token;
+    public long sinceRevision;
+    public long revision;
+    public long clientSeq;
+    public bool duplicate;
+    public string opType;
+    public string payloadJson;
+    public string snapshotJson;
+    public CollabOp op;
+    public List<CollabOp> ops;
+    public CollabPresence presence;
+    public List<CollabPresence> members;
+    public string errorCode;
+    public string errorMessage;
+
+    public CollabEnvelope() {
+        this.type = "";
+        this.productId = "";
+        this.roomId = "";
+        this.token = "";
+        this.sinceRevision = 0L;
+        this.revision = 0L;
+        this.clientSeq = 0L;
+        this.duplicate = false;
+        this.opType = "";
+        this.payloadJson = "";
+        this.snapshotJson = "";
+        this.op = null;
+        this.ops = new List<CollabOp>();
+        this.presence = null;
+        this.members = new List<CollabPresence>();
+        this.errorCode = "";
+        this.errorMessage = "";
+    }
+
+    public static CollabEnvelope ErrorFrame(string code, string message) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "error";
+        e.errorCode = code == null ? "error" : code;
+        e.errorMessage = message == null ? "" : message;
+        return e;
+    }
+
+    public static CollabEnvelope AckFrame(string productId, string roomId, long clientSeq, long revision, bool duplicate) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "ack";
+        e.productId = productId == null ? "" : productId;
+        e.roomId = roomId == null ? "" : roomId;
+        e.clientSeq = clientSeq;
+        e.revision = revision;
+        e.duplicate = duplicate;
+        return e;
+    }
+
+    public static CollabEnvelope OpBroadcastFrame(CollabOp op) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "op";
+        if (op != null) {
+            e.productId = op.productId;
+            e.roomId = op.roomId;
+            e.revision = op.revision;
+            e.clientSeq = op.clientSeq;
+            e.opType = op.opType;
+            e.payloadJson = op.payloadJson;
+            e.op = op;
+        }
+        return e;
+    }
+
+    public static CollabEnvelope SyncFrame(string productId, string roomId, long currentRevision,
+        string snapshotJson, List<CollabOp> ops, List<CollabPresence> members) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "sync";
+        e.productId = productId == null ? "" : productId;
+        e.roomId = roomId == null ? "" : roomId;
+        e.revision = currentRevision;
+        e.snapshotJson = snapshotJson == null ? "" : snapshotJson;
+        if (ops != null) { e.ops = ops; }
+        if (members != null) { e.members = members; }
+        return e;
+    }
+
+    public static CollabEnvelope PresenceBroadcastFrame(string productId, string roomId,
+        CollabPresence presence, List<CollabPresence> members) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "presence";
+        e.productId = productId == null ? "" : productId;
+        e.roomId = roomId == null ? "" : roomId;
+        e.presence = presence;
+        if (members != null) { e.members = members; }
+        return e;
+    }
+
+    public string ToJson() {
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("type", this.type == null ? "" : this.type);
+        if (this.productId != null && this.productId != "") { root.PutStr("productId", this.productId); }
+        if (this.roomId != null && this.roomId != "") { root.PutStr("roomId", this.roomId); }
+        if (this.token != null && this.token != "") { root.PutStr("token", this.token); }
+        if (this.sinceRevision > 0L) { root.PutInt("sinceRevision", this.sinceRevision); }
+        if (this.revision > 0L) { root.PutInt("revision", this.revision); }
+        if (this.clientSeq > 0L) { root.PutInt("clientSeq", this.clientSeq); }
+        if (this.duplicate) { root.PutBool("duplicate", true); }
+        if (this.opType != null && this.opType != "") { root.PutStr("opType", this.opType); }
+        if (this.payloadJson != null && this.payloadJson != "") { root.PutStr("payloadJson", this.payloadJson); }
+        if (this.snapshotJson != null && this.snapshotJson != "") { root.PutStr("snapshotJson", this.snapshotJson); }
+        if (this.op != null) { root.Put("op", this.op.ToJsonValue()); }
+        if (this.ops != null && this.ops.Count > 0) {
+            JsonValue arr = JsonValue.NewArray();
+            for (int i = 0; i < this.ops.Count; i = i + 1) {
+                if (this.ops[i] != null) { arr.Append(this.ops[i].ToJsonValue()); }
+            }
+            root.Put("ops", arr);
+        }
+        if (this.presence != null) { root.Put("presence", this.presence.ToJsonValue()); }
+        if (this.members != null && this.members.Count > 0) {
+            JsonValue mArr = JsonValue.NewArray();
+            for (int i = 0; i < this.members.Count; i = i + 1) {
+                if (this.members[i] != null) { mArr.Append(this.members[i].ToJsonValue()); }
+            }
+            root.Put("members", mArr);
+        }
+        if (this.errorCode != null && this.errorCode != "") { root.PutStr("errorCode", this.errorCode); }
+        if (this.errorMessage != null && this.errorMessage != "") { root.PutStr("errorMessage", this.errorMessage); }
+        return root.ToJson();
+    }
+
+    public static CollabEnvelope FromJson(string raw) {
+        if (raw == null || raw.Trim() == "") { return null; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(raw); } catch (Exception) { return null; }
+        if (root == null || !root.IsObject()) { return null; }
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = root.Str("type", "").Trim().ToLower();
+        e.productId = root.Str("productId", "").Trim().ToLower();
+        e.roomId = root.Str("roomId", "").Trim();
+        e.token = root.Str("token", "").Trim();
+        e.sinceRevision = root.Long("sinceRevision", 0L);
+        e.revision = root.Long("revision", 0L);
+        e.clientSeq = root.Long("clientSeq", 0L);
+        e.duplicate = root.Bool("duplicate", false);
+        e.opType = root.Str("opType", "").Trim();
+        e.payloadJson = root.Str("payloadJson", "");
+        e.snapshotJson = root.Str("snapshotJson", "");
+        JsonValue opObj = root.Get("op");
+        if (opObj != null && opObj.IsObject()) {
+            e.op = CollabOp.FromJsonValue(opObj);
+        }
+        JsonValue opsArr = root.Get("ops");
+        if (opsArr != null && opsArr.IsArray()) {
+            int n = opsArr.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                CollabOp item = CollabOp.FromJsonValue(opsArr.At(i));
+                if (item != null) { e.ops.Add(item); }
+            }
+        }
+        JsonValue presObj = root.Get("presence");
+        if (presObj != null && presObj.IsObject()) {
+            e.presence = CollabPresence.FromJsonValue(presObj);
+        }
+        JsonValue memArr = root.Get("members");
+        if (memArr != null && memArr.IsArray()) {
+            int m = memArr.Count();
+            for (int i = 0; i < m; i = i + 1) {
+                CollabPresence mp = CollabPresence.FromJsonValue(memArr.At(i));
+                if (mp != null) { e.members.Add(mp); }
+            }
+        }
+        e.errorCode = root.Str("errorCode", "").Trim();
+        e.errorMessage = root.Str("errorMessage", "").Trim();
+        return e;
+    }
+}

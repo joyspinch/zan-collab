@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Collab;
+
+// 多产品多房间协同中枢（纯逻辑，零 Socket 耦合）：统一处理 join / op / snapshot / presence / leave 协议帧与断线清理。
+public class CollabRoomHub {
+    public CollabAuthGate authGate;
+    public CollabWalStore store;
+    public Dictionary<string, CollabRoom> rooms;
+    public Dictionary<string, CollabPrincipal> connPrincipals;
+    public Dictionary<string, string> connRoomKeys;
+    public int maxOpPayloadBytes;
+
+    public CollabRoomHub(CollabAuthGate authGate, CollabWalStore store) {
+        this.authGate = authGate != null ? authGate : new CollabAuthGate();
+        this.store = store;
+        this.rooms = new Dictionary<string, CollabRoom>();
+        this.connPrincipals = new Dictionary<string, CollabPrincipal>();
+        this.connRoomKeys = new Dictionary<string, string>();
+        this.maxOpPayloadBytes = 1048576;
+    }
+
+    public static string MakeRoomKey(string productId, string roomId) {
+        string p = productId == null ? "" : productId.Trim().ToLower();
+        string r = roomId == null ? "" : roomId.Trim();
+        return p + ":" + r;
+    }
+
+    public CollabRoom GetOrLoadRoom(string productId, string roomId) {
+        string key = CollabRoomHub.MakeRoomKey(productId, roomId);
+        CollabRoom room = null;
+        if (this.rooms.TryGetValue(key, out room) && room != null) {
+            return room;
+        }
+        room = new CollabRoom(productId, roomId);
+        if (this.store != null) {
+            long snapRev = 0L;
+            string snapJson = "";
+            List<CollabOp> ops = null;
+            if (this.store.LoadRoom(productId, roomId, out snapRev, out snapJson, out ops)) {
+                room.Restore(snapRev, snapJson, ops);
+            }
+        }
+        this.rooms[key] = room;
+        return room;
+    }
+
+    public int RoomCount() {
+        return this.rooms.Count;
+    }
+
+    public void HandleFrame(string connId, string rawJson, long nowUnix,
+        out string replyJson, out string broadcastRoomKey, out string broadcastJson) {
+        replyJson = "";
+        broadcastRoomKey = "";
+        broadcastJson = "";
+
+        CollabEnvelope req = CollabEnvelope.FromJson(rawJson);
+        if (req == null || req.type == "") {
+            replyJson = CollabEnvelope.ErrorFrame("bad_frame", "无效的协同协议 JSON 帧").ToJson();
+            return;
+        }
+
+        if (req.type == "join") {
+            if (req.productId == "" || req.roomId == "") {
+                replyJson = CollabEnvelope.ErrorFrame("missing_room", "join 帧缺少 productId 或 roomId").ToJson();
+                return;
+            }
+            CollabPrincipal principal = null;
+            string authErr = "";
+            if (!this.authGate.Authenticate(req.token, req.productId, nowUnix, out principal, out authErr)) {
+                replyJson = CollabEnvelope.ErrorFrame("unauthorized", authErr != "" ? authErr : "鉴权失败").ToJson();
+                return;
+            }
+            CollabRoom room = this.GetOrLoadRoom(req.productId, req.roomId);
+            string roomKey = CollabRoomHub.MakeRoomKey(req.productId, req.roomId);
+            this.connPrincipals[connId] = principal;
+            this.connRoomKeys[connId] = roomKey;
+
+            CollabPresence pres = new CollabPresence();
+            pres.userId = principal.userId;
+            pres.displayName = principal.displayName;
+            pres.role = principal.role;
+            pres.updatedUnix = nowUnix;
+            room.UpdatePresence(pres);
+
+            string snapOut = req.sinceRevision <= room.snapshotRevision ? room.snapshotJson : "";
+            List<CollabOp> pendingOps = room.OpsSince(req.sinceRevision);
+            List<CollabPresence> members = room.MemberList();
+            replyJson = CollabEnvelope.SyncFrame(room.productId, room.roomId, room.currentRevision, snapOut, pendingOps, members).ToJson();
+            broadcastRoomKey = roomKey;
+            broadcastJson = CollabEnvelope.PresenceBroadcastFrame(room.productId, room.roomId, pres, members).ToJson();
+            return;
+        }
+
+        CollabPrincipal cur = null;
+        string boundRoomKey = "";
+        if (!this.connPrincipals.TryGetValue(connId, out cur) || cur == null
+            || !this.connRoomKeys.TryGetValue(connId, out boundRoomKey) || boundRoomKey == "") {
+            replyJson = CollabEnvelope.ErrorFrame("not_joined", "连接尚未加入任何协同房间").ToJson();
+            return;
+        }
+        CollabRoom boundRoom = null;
+        if (!this.rooms.TryGetValue(boundRoomKey, out boundRoom) || boundRoom == null) {
+            replyJson = CollabEnvelope.ErrorFrame("room_missing", "目标协同房间不存在").ToJson();
+            return;
+        }
+
+        if (req.type == "op") {
+            if (!cur.canWrite) {
+                replyJson = CollabEnvelope.ErrorFrame("forbidden", "当前授权档位为只读，无法写入协同变更").ToJson();
+                return;
+            }
+            string payload = req.payloadJson == null ? "{}" : req.payloadJson;
+            if (payload.Length > this.maxOpPayloadBytes) {
+                replyJson = CollabEnvelope.ErrorFrame("payload_too_large", "协同操作载荷超过大小上限").ToJson();
+                return;
+            }
+            CollabOp assigned = null;
+            bool dup = false;
+            if (!boundRoom.ApplyOp(cur, req.clientSeq, req.opType, payload, nowUnix, out assigned, out dup)) {
+                replyJson = CollabEnvelope.ErrorFrame("apply_failed", "应用协同操作失败").ToJson();
+                return;
+            }
+            if (!dup && this.store != null) {
+                this.store.AppendOp(boundRoom.productId, boundRoom.roomId, assigned);
+            }
+            replyJson = CollabEnvelope.AckFrame(boundRoom.productId, boundRoom.roomId, req.clientSeq, assigned.revision, dup).ToJson();
+            if (!dup) {
+                broadcastRoomKey = boundRoomKey;
+                broadcastJson = CollabEnvelope.OpBroadcastFrame(assigned).ToJson();
+            }
+            return;
+        }
+
+        if (req.type == "snapshot") {
+            if (!cur.canWrite) {
+                replyJson = CollabEnvelope.ErrorFrame("forbidden", "无权限提交房间快照").ToJson();
+                return;
+            }
+            boundRoom.CompactSnapshot(req.snapshotJson);
+            if (this.store != null) {
+                this.store.WriteSnapshot(boundRoom.productId, boundRoom.roomId, boundRoom.snapshotRevision, boundRoom.snapshotJson);
+            }
+            replyJson = CollabEnvelope.AckFrame(boundRoom.productId, boundRoom.roomId, req.clientSeq, boundRoom.snapshotRevision, false).ToJson();
+            return;
+        }
+
+        if (req.type == "presence") {
+            CollabPresence p = req.presence != null ? req.presence : new CollabPresence();
+            p.userId = cur.userId;
+            p.displayName = cur.displayName;
+            p.role = cur.role;
+            p.updatedUnix = nowUnix;
+            boundRoom.UpdatePresence(p);
+            broadcastRoomKey = boundRoomKey;
+            broadcastJson = CollabEnvelope.PresenceBroadcastFrame(boundRoom.productId, boundRoom.roomId, p, boundRoom.MemberList()).ToJson();
+            return;
+        }
+
+        if (req.type == "leave") {
+            this.Disconnect(connId, out broadcastRoomKey, out broadcastJson);
+            replyJson = CollabEnvelope.AckFrame(boundRoom.productId, boundRoom.roomId, req.clientSeq, boundRoom.currentRevision, false).ToJson();
+            return;
+        }
+
+        replyJson = CollabEnvelope.ErrorFrame("unsupported_type", "不支持的协同帧类型: " + req.type).ToJson();
+    }
+
+    public void Disconnect(string connId, out string broadcastRoomKey, out string broadcastJson) {
+        broadcastRoomKey = "";
+        broadcastJson = "";
+        CollabPrincipal cur = null;
+        string roomKey = "";
+        bool hasPrincipal = this.connPrincipals.TryGetValue(connId, out cur);
+        bool hasRoom = this.connRoomKeys.TryGetValue(connId, out roomKey);
+        this.connPrincipals.Remove(connId);
+        this.connRoomKeys.Remove(connId);
+        if (!hasPrincipal || !hasRoom || cur == null || roomKey == "") { return; }
+        CollabRoom room = null;
+        if (!this.rooms.TryGetValue(roomKey, out room) || room == null) { return; }
+        room.RemoveMember(cur.userId);
+        broadcastRoomKey = roomKey;
+        broadcastJson = CollabEnvelope.PresenceBroadcastFrame(room.productId, room.roomId, null, room.MemberList()).ToJson();
+    }
+}

@@ -1,0 +1,50 @@
+using System;
+using Zan.Json;
+
+namespace Zan.Collab;
+
+// 在线成员状态与光标/选区广播数据（MindMap 节点选中、CAD 坐标/实体高亮、PS 画笔/图层选中均透传于 cursorJson / selectionJson）。
+public class CollabPresence {
+    public string userId;
+    public string displayName;
+    public string role;
+    public string colorHex;
+    public string cursorJson;
+    public string selectionJson;
+    public long updatedUnix;
+
+    public CollabPresence() {
+        this.userId = "";
+        this.displayName = "";
+        this.role = "editor";
+        this.colorHex = "#3B82F6";
+        this.cursorJson = "{}";
+        this.selectionJson = "{}";
+        this.updatedUnix = 0L;
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("userId", this.userId == null ? "" : this.userId);
+        obj.PutStr("displayName", this.displayName == null ? "" : this.displayName);
+        obj.PutStr("role", this.role == null ? "editor" : this.role);
+        obj.PutStr("colorHex", this.colorHex == null || this.colorHex == "" ? "#3B82F6" : this.colorHex);
+        obj.PutStr("cursorJson", this.cursorJson == null || this.cursorJson == "" ? "{}" : this.cursorJson);
+        obj.PutStr("selectionJson", this.selectionJson == null || this.selectionJson == "" ? "{}" : this.selectionJson);
+        obj.PutInt("updatedUnix", this.updatedUnix);
+        return obj;
+    }
+
+    public static CollabPresence FromJsonValue(JsonValue obj) {
+        if (obj == null || !obj.IsObject()) { return null; }
+        CollabPresence p = new CollabPresence();
+        p.userId = obj.Str("userId", "").Trim();
+        p.displayName = obj.Str("displayName", "").Trim();
+        p.role = obj.Str("role", "editor").Trim();
+        p.colorHex = obj.Str("colorHex", "#3B82F6").Trim();
+        p.cursorJson = obj.Str("cursorJson", "{}");
+        p.selectionJson = obj.Str("selectionJson", "{}");
+        p.updatedUnix = obj.Long("updatedUnix", 0L);
+        return p;
+    }
+}

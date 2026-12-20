@@ -1,0 +1,115 @@
+using System;
+using Zan.Account;
+using Zan.Security.Cryptography;
+
+namespace Zan.Collab;
+
+// 协同接入鉴权门卫：默认 fail-closed，直接复用 Zan.Account.AccountJwtBridge 校验 HS256 / RS256 令牌与 productId 受众。
+public class CollabAuthGate {
+    public string jwtSecret;
+    public RsaKey rsaPublicKey;
+    public string staticToken;
+    public bool allowAnonymous;
+    public bool requirePaidForWrite;
+
+    public CollabAuthGate() {
+        this.jwtSecret = "";
+        this.rsaPublicKey = null;
+        this.staticToken = "";
+        this.allowAnonymous = false;
+        this.requirePaidForWrite = false;
+    }
+
+    public CollabAuthGate SetJwtSecret(string secret) {
+        this.jwtSecret = secret == null ? "" : secret.Trim();
+        return this;
+    }
+
+    public CollabAuthGate SetRsaPublicKey(RsaKey pubKey) {
+        this.rsaPublicKey = pubKey;
+        return this;
+    }
+
+    public CollabAuthGate SetStaticToken(string token) {
+        this.staticToken = token == null ? "" : token.Trim();
+        return this;
+    }
+
+    public CollabAuthGate SetRequirePaidForWrite(bool required) {
+        this.requirePaidForWrite = required;
+        return this;
+    }
+
+    public CollabAuthGate SetAllowAnonymous(bool allow) {
+        this.allowAnonymous = allow;
+        return this;
+    }
+
+    public bool Authenticate(string token, string expectedProductId, long nowUnix, out CollabPrincipal principal, out string err) {
+        principal = null;
+        err = "";
+        string tok = token == null ? "" : token.Trim();
+        string pid = expectedProductId == null ? "" : expectedProductId.Trim().ToLower();
+
+        if (this.rsaPublicKey != null) {
+            string uid = "";
+            string name = "";
+            string edition = "";
+            int tenantId = 0;
+            if (!AccountJwtBridge.VerifyCollabJwtRs256(tok, this.rsaPublicKey, pid, nowUnix,
+                out uid, out name, out edition, out tenantId, out err)) {
+                return false;
+            }
+            principal = this.BuildPrincipal(uid, name, edition, tenantId, pid);
+            return true;
+        }
+
+        if (this.jwtSecret != "") {
+            string uid = "";
+            string name = "";
+            string edition = "";
+            int tenantId = 0;
+            if (!AccountJwtBridge.VerifyCollabJwtHs256(tok, this.jwtSecret, pid, nowUnix,
+                out uid, out name, out edition, out tenantId, out err)) {
+                return false;
+            }
+            principal = this.BuildPrincipal(uid, name, edition, tenantId, pid);
+            return true;
+        }
+
+        if (this.staticToken != "") {
+            if (!Jwt.FixedEquals(tok, tok.Length, this.staticToken, this.staticToken.Length)) {
+                err = "invalid static token";
+                return false;
+            }
+            principal = this.BuildPrincipal("static_user", "Member", "pro", 0, pid);
+            return true;
+        }
+
+        if (this.allowAnonymous) {
+            principal = this.BuildPrincipal("anon", "Guest", "community", 0, pid);
+            return true;
+        }
+
+        err = "collab auth gate is not configured";
+        return false;
+    }
+
+    CollabPrincipal BuildPrincipal(string uid, string name, string edition, int tenantId, string productId) {
+        CollabPrincipal p = new CollabPrincipal();
+        p.userId = uid;
+        p.displayName = (name != null && name != "") ? name : uid;
+        p.edition = (edition != null && edition != "") ? edition : "community";
+        p.tenantId = tenantId;
+        p.productId = productId;
+        bool paidOrTrial = p.edition == "pro" || p.edition == "enterprise" || p.edition == "trial";
+        if (this.requirePaidForWrite && !paidOrTrial) {
+            p.role = "viewer";
+            p.canWrite = false;
+        } else {
+            p.role = "editor";
+            p.canWrite = true;
+        }
+        return p;
+    }
+}

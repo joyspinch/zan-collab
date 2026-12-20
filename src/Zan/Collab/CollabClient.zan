@@ -1,0 +1,111 @@
+using System;
+using Zan.Net.WebSocket;
+
+namespace Zan.Collab;
+
+// 可复用的通用协同 WebSocket 客户端：供 ZanMind / ZanCAD / ZanPS / ZanOffice 连接任意 CollabServer 实例。
+public class CollabClient : IDisposable {
+    public WebSocketClient ws;
+    public string productId;
+    public string roomId;
+    public long lastKnownRevision;
+    private long nextSeq;
+
+    public CollabClient(string productId, string roomId) {
+        this.ws = null;
+        this.productId = productId == null ? "" : productId.Trim().ToLower();
+        this.roomId = roomId == null ? "" : roomId.Trim();
+        this.lastKnownRevision = 0L;
+        this.nextSeq = 0L;
+    }
+
+    public bool IsConnected() {
+        return this.ws != null && this.ws.IsConnected();
+    }
+
+    public async bool ConnectAsync(string host, int port, string path) {
+        string reqPath = (path == null || path.Trim() == "") ? "/ws" : path.Trim();
+        this.ws = await WebSocketClient.ConnectAsync(host, port, reqPath);
+        return this.IsConnected();
+    }
+
+    public async void JoinAsync(string bearerJwt, long sinceRevision) {
+        if (!this.IsConnected()) { return; }
+        CollabEnvelope env = new CollabEnvelope();
+        env.type = "join";
+        env.productId = this.productId;
+        env.roomId = this.roomId;
+        env.token = bearerJwt == null ? "" : bearerJwt.Trim();
+        env.sinceRevision = sinceRevision;
+        await this.ws.SendText(env.ToJson());
+    }
+
+    public async long SendOpAsync(string opType, string payloadJson) {
+        if (!this.IsConnected()) { return 0L; }
+        this.nextSeq = this.nextSeq + 1L;
+        CollabEnvelope env = new CollabEnvelope();
+        env.type = "op";
+        env.productId = this.productId;
+        env.roomId = this.roomId;
+        env.clientSeq = this.nextSeq;
+        env.opType = opType == null ? "" : opType.Trim();
+        env.payloadJson = payloadJson == null ? "{}" : payloadJson;
+        await this.ws.SendText(env.ToJson());
+        return this.nextSeq;
+    }
+
+    public async void SendPresenceAsync(CollabPresence presence) {
+        if (!this.IsConnected() || presence == null) { return; }
+        CollabEnvelope env = new CollabEnvelope();
+        env.type = "presence";
+        env.productId = this.productId;
+        env.roomId = this.roomId;
+        env.presence = presence;
+        await this.ws.SendText(env.ToJson());
+    }
+
+    public async void SendSnapshotAsync(string snapshotJson) {
+        if (!this.IsConnected()) { return; }
+        this.nextSeq = this.nextSeq + 1L;
+        CollabEnvelope env = new CollabEnvelope();
+        env.type = "snapshot";
+        env.productId = this.productId;
+        env.roomId = this.roomId;
+        env.clientSeq = this.nextSeq;
+        env.snapshotJson = snapshotJson == null ? "" : snapshotJson;
+        await this.ws.SendText(env.ToJson());
+    }
+
+    public async CollabEnvelope RecvFrameAsync(int timeoutMs) {
+        if (!this.IsConnected()) { return null; }
+        string raw = await this.ws.RecvText(timeoutMs);
+        if (raw == null || raw.Trim() == "") { return null; }
+        CollabEnvelope env = CollabEnvelope.FromJson(raw);
+        if (env != null && env.revision > this.lastKnownRevision) {
+            this.lastKnownRevision = env.revision;
+        }
+        return env;
+    }
+
+    public async void LeaveAsync() {
+        if (!this.IsConnected()) { return; }
+        CollabEnvelope env = new CollabEnvelope();
+        env.type = "leave";
+        env.productId = this.productId;
+        env.roomId = this.roomId;
+        await this.ws.SendText(env.ToJson());
+    }
+
+    public async void CloseAsync() {
+        if (this.ws != null) {
+            await this.ws.Close();
+        }
+    }
+
+    public void Dispose() {
+        if (this.ws != null) {
+            this.ws.Dispose();
+            this.ws = null;
+        }
+    }
+}

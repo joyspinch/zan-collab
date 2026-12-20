@@ -1,0 +1,139 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Collab;
+
+// 单个协同房间的权威状态：维护单调递增 revision、幂等 clientSeq 去重表、增量操作日志与在线成员列表。
+public class CollabRoom {
+    public string productId;
+    public string roomId;
+    public long currentRevision;
+    public long snapshotRevision;
+    public string snapshotJson;
+    public List<CollabOp> opLog;
+    public Dictionary<string, long> clientLastSeq;
+    public Dictionary<string, long> clientLastRev;
+    public Dictionary<string, CollabPresence> members;
+
+    public CollabRoom(string productId, string roomId) {
+        this.productId = productId == null ? "" : productId.Trim().ToLower();
+        this.roomId = roomId == null ? "" : roomId.Trim();
+        this.currentRevision = 0L;
+        this.snapshotRevision = 0L;
+        this.snapshotJson = "";
+        this.opLog = new List<CollabOp>();
+        this.clientLastSeq = new Dictionary<string, long>();
+        this.clientLastRev = new Dictionary<string, long>();
+        this.members = new Dictionary<string, CollabPresence>();
+    }
+
+    public void Restore(long snapRev, string snapJson, List<CollabOp> ops) {
+        this.snapshotRevision = snapRev;
+        this.snapshotJson = snapJson == null ? "" : snapJson;
+        this.currentRevision = snapRev;
+        this.opLog.Clear();
+        if (ops != null) {
+            for (int i = 0; i < ops.Count; i = i + 1) {
+                CollabOp op = ops[i];
+                if (op == null) { continue; }
+                this.opLog.Add(op);
+                if (op.revision > this.currentRevision) {
+                    this.currentRevision = op.revision;
+                }
+                if (op.authorId != "" && op.clientSeq > 0L) {
+                    long prevSeq = 0L;
+                    if (!this.clientLastSeq.TryGetValue(op.authorId, out prevSeq) || op.clientSeq > prevSeq) {
+                        this.clientLastSeq[op.authorId] = op.clientSeq;
+                        this.clientLastRev[op.authorId] = op.revision;
+                    }
+                }
+            }
+        }
+    }
+
+    public bool ApplyOp(CollabPrincipal principal, long clientSeq, string opType, string payloadJson, long nowUnix,
+        out CollabOp assignedOp, out bool duplicate) {
+        assignedOp = null;
+        duplicate = false;
+        if (principal == null || !principal.canWrite) { return false; }
+        string uid = principal.userId == null ? "" : principal.userId.Trim();
+        if (uid != "" && clientSeq > 0L) {
+            long prevSeq = 0L;
+            if (this.clientLastSeq.TryGetValue(uid, out prevSeq) && clientSeq <= prevSeq) {
+                duplicate = true;
+                long prevRev = this.currentRevision;
+                this.clientLastRev.TryGetValue(uid, out prevRev);
+                CollabOp dup = new CollabOp();
+                dup.revision = prevRev;
+                dup.roomId = this.roomId;
+                dup.productId = this.productId;
+                dup.authorId = uid;
+                dup.authorName = principal.displayName;
+                dup.clientSeq = clientSeq;
+                dup.timestampUnix = nowUnix;
+                dup.opType = opType == null ? "" : opType;
+                dup.payloadJson = payloadJson == null ? "{}" : payloadJson;
+                assignedOp = dup;
+                return true;
+            }
+        }
+
+        this.currentRevision = this.currentRevision + 1L;
+        CollabOp op = new CollabOp();
+        op.revision = this.currentRevision;
+        op.roomId = this.roomId;
+        op.productId = this.productId;
+        op.authorId = uid;
+        op.authorName = principal.displayName == null ? "" : principal.displayName;
+        op.clientSeq = clientSeq;
+        op.timestampUnix = nowUnix;
+        op.opType = opType == null ? "" : opType.Trim();
+        op.payloadJson = (payloadJson == null || payloadJson == "") ? "{}" : payloadJson;
+        this.opLog.Add(op);
+        if (uid != "" && clientSeq > 0L) {
+            this.clientLastSeq[uid] = clientSeq;
+            this.clientLastRev[uid] = op.revision;
+        }
+        assignedOp = op;
+        return true;
+    }
+
+    public List<CollabOp> OpsSince(long sinceRevision) {
+        List<CollabOp> outList = new List<CollabOp>();
+        for (int i = 0; i < this.opLog.Count; i = i + 1) {
+            CollabOp op = this.opLog[i];
+            if (op != null && op.revision > sinceRevision) {
+                outList.Add(op);
+            }
+        }
+        return outList;
+    }
+
+    public void CompactSnapshot(string snapJson) {
+        this.snapshotJson = snapJson == null ? "" : snapJson;
+        this.snapshotRevision = this.currentRevision;
+        this.opLog.Clear();
+    }
+
+    public void UpdatePresence(CollabPresence presence) {
+        if (presence == null || presence.userId == null || presence.userId.Trim() == "") { return; }
+        this.members[presence.userId.Trim()] = presence;
+    }
+
+    public void RemoveMember(string userId) {
+        if (userId == null || userId.Trim() == "") { return; }
+        this.members.Remove(userId.Trim());
+    }
+
+    public List<CollabPresence> MemberList() {
+        List<CollabPresence> list = new List<CollabPresence>();
+        List<string> keys = this.members.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            CollabPresence p = null;
+            if (this.members.TryGetValue(keys[i], out p) && p != null) {
+                list.Add(p);
+            }
+        }
+        return list;
+    }
+}

@@ -1,0 +1,21 @@
+# Build & Cache outputs
+build/
+.zan-cache/
+publish/
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.log
+*.wal
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.cursor/

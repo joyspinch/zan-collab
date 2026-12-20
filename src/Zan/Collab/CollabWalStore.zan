@@ -1,0 +1,130 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Json;
+
+namespace Zan.Collab;
+
+// 按房间（<dataDir>/<productId>/<roomId>/）持久化的 WAL（JSONL）+ 原子 Snapshot 存储。
+public class CollabWalStore {
+    public string rootDir;
+
+    public CollabWalStore(string rootDir) {
+        this.rootDir = rootDir == null ? "" : rootDir.Trim().Replace("\\", "/");
+    }
+
+    // 严格清洗路径段，阻断路径穿越（.. / \ 及控制字符）。
+    public static string SanitizeSegment(string seg) {
+        if (seg == null) { return ""; }
+        string s = seg.Trim();
+        if (s == "" || s == "." || s == "..") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || c == 45 || c == 95 || c == 46;
+            if (ok) {
+                sb.Append(s.Substring(i, 1));
+            } else {
+                sb.Append("_");
+            }
+        }
+        string cleaned = sb.ToString();
+        while (cleaned.IndexOf("..") >= 0) {
+            cleaned = cleaned.Replace("..", "_");
+        }
+        if (cleaned == "" || cleaned == ".") { return ""; }
+        return cleaned;
+    }
+
+    string RoomDir(string productId, string roomId) {
+        if (this.rootDir == "") { return ""; }
+        string pSeg = CollabWalStore.SanitizeSegment(productId == null || productId == "" ? "default" : productId.ToLower());
+        string rSeg = CollabWalStore.SanitizeSegment(roomId);
+        if (pSeg == "" || rSeg == "") { return ""; }
+        return Path.Combine(Path.Combine(this.rootDir, pSeg), rSeg).Replace("\\", "/");
+    }
+
+    public bool AppendOp(string productId, string roomId, CollabOp op) {
+        if (op == null) { return false; }
+        string dir = this.RoomDir(productId, roomId);
+        if (dir == "") { return false; }
+        try {
+            if (!Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            string walPath = Path.Combine(dir, "ops.wal").Replace("\\", "/");
+            string line = op.ToJson() + "\n";
+            File.AppendAllText(walPath, line);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public bool WriteSnapshot(string productId, string roomId, long revision, string snapshotJson) {
+        string dir = this.RoomDir(productId, roomId);
+        if (dir == "") { return false; }
+        try {
+            if (!Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            JsonValue obj = JsonValue.NewObject();
+            obj.PutInt("revision", revision);
+            obj.PutStr("snapshotJson", snapshotJson == null ? "" : snapshotJson);
+            string snapPath = Path.Combine(dir, "state.snap.json").Replace("\\", "/");
+            string tmpPath = snapPath + ".tmp";
+            File.WriteAllText(tmpPath, obj.ToJson() + "\n");
+            File.Move(tmpPath, snapPath, true);
+
+            // 快照落盘后清空已压缩的旧 WAL。
+            string walPath = Path.Combine(dir, "ops.wal").Replace("\\", "/");
+            File.WriteAllText(walPath, "");
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public bool LoadRoom(string productId, string roomId, out long snapshotRevision, out string snapshotJson, out List<CollabOp> ops) {
+        snapshotRevision = 0L;
+        snapshotJson = "";
+        ops = new List<CollabOp>();
+        string dir = this.RoomDir(productId, roomId);
+        if (dir == "" || !Directory.Exists(dir)) { return false; }
+        bool found = false;
+        try {
+            string snapPath = Path.Combine(dir, "state.snap.json").Replace("\\", "/");
+            if (File.Exists(snapPath)) {
+                string rawSnap = File.ReadAllText(snapPath);
+                JsonValue obj = JsonValue.Parse(rawSnap);
+                if (obj != null && obj.IsObject()) {
+                    snapshotRevision = obj.Long("revision", 0L);
+                    snapshotJson = obj.Str("snapshotJson", "");
+                    found = true;
+                }
+            }
+        } catch (Exception) { }
+
+        try {
+            string walPath = Path.Combine(dir, "ops.wal").Replace("\\", "/");
+            if (File.Exists(walPath)) {
+                string rawWal = File.ReadAllText(walPath);
+                if (rawWal != null && rawWal.Trim() != "") {
+                    List<string> lines = rawWal.Split("\n");
+                    for (int i = 0; i < lines.Count; i = i + 1) {
+                        string ln = lines[i].Trim();
+                        if (ln == "") { continue; }
+                        CollabOp op = CollabOp.FromJson(ln);
+                        if (op != null && op.revision > snapshotRevision) {
+                            ops.Add(op);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception) { }
+        return found;
+    }
+}

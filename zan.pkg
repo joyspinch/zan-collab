@@ -1,0 +1,14 @@
+name = "Zan.Collab"
+namespace_root = "Zan.Collab"
+version = "1.0.0"
+description = "Domain-agnostic real-time collaboration engine, multi-room authority hub, WAL+Snapshot persistence, WebSocket server/client, and Zan.Account JWT auth gate for ZanOffice, ZanMind, ZanCAD, and ZanPS"
+author = "Zan Team"
+license = "MIT"
+capabilities = ["File", "Net"]
+
+[dependencies]
+Zan.Account = { version = "^1.0.0", source = "github:joyspinch/zan-account#main" }
+Zan.IO = { version = "^1.0.0", source = "github:joyspinch/zan-io#main" }
+Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Net = { version = "^1.0.0", source = "github:joyspinch/zan-net#main" }
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }

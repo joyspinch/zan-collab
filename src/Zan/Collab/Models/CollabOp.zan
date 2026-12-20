@@ -1,0 +1,69 @@
+using System;
+using Zan.Json;
+
+namespace Zan.Collab;
+
+// 业务无关的协同操作记录：底座负责定序（revision）与幂等去重（clientSeq），各产品通过 opType + payloadJson 承载自身领域变更。
+public class CollabOp {
+    public long revision;
+    public string roomId;
+    public string productId;
+    public string authorId;
+    public string authorName;
+    public long clientSeq;
+    public long timestampUnix;
+    public string opType;
+    public string payloadJson;
+
+    public CollabOp() {
+        this.revision = 0L;
+        this.roomId = "";
+        this.productId = "";
+        this.authorId = "";
+        this.authorName = "";
+        this.clientSeq = 0L;
+        this.timestampUnix = 0L;
+        this.opType = "";
+        this.payloadJson = "{}";
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutInt("revision", this.revision);
+        obj.PutStr("roomId", this.roomId == null ? "" : this.roomId);
+        obj.PutStr("productId", this.productId == null ? "" : this.productId);
+        obj.PutStr("authorId", this.authorId == null ? "" : this.authorId);
+        obj.PutStr("authorName", this.authorName == null ? "" : this.authorName);
+        obj.PutInt("clientSeq", this.clientSeq);
+        obj.PutInt("timestampUnix", this.timestampUnix);
+        obj.PutStr("opType", this.opType == null ? "" : this.opType);
+        obj.PutStr("payloadJson", this.payloadJson == null || this.payloadJson == "" ? "{}" : this.payloadJson);
+        return obj;
+    }
+
+    public string ToJson() {
+        return this.ToJsonValue().ToJson();
+    }
+
+    public static CollabOp FromJsonValue(JsonValue obj) {
+        if (obj == null || !obj.IsObject()) { return null; }
+        CollabOp op = new CollabOp();
+        op.revision = obj.Long("revision", 0L);
+        op.roomId = obj.Str("roomId", "").Trim();
+        op.productId = obj.Str("productId", "").Trim().ToLower();
+        op.authorId = obj.Str("authorId", "").Trim();
+        op.authorName = obj.Str("authorName", "").Trim();
+        op.clientSeq = obj.Long("clientSeq", 0L);
+        op.timestampUnix = obj.Long("timestampUnix", 0L);
+        op.opType = obj.Str("opType", "").Trim();
+        op.payloadJson = obj.Str("payloadJson", "{}");
+        return op;
+    }
+
+    public static CollabOp FromJson(string raw) {
+        if (raw == null || raw.Trim() == "") { return null; }
+        JsonValue v = null;
+        try { v = JsonValue.Parse(raw); } catch (Exception) { return null; }
+        return CollabOp.FromJsonValue(v);
+    }
+}

@@ -1,0 +1,127 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.WebSocket;
+
+namespace Zan.Collab;
+
+// 可复用的通用 WebSocket 协同服务端：将 Zan.Net.WebSocket 连接生命周期与 CollabRoomHub 绑定，供 ZanMind / ZanCAD / ZanPS / ZanOffice 共用。
+public class CollabServer : IDisposable {
+    public WebSocketServer wsServer;
+    public CollabRoomHub hub;
+    private Dictionary<string, WebSocketConnection> activeConns;
+    private Dictionary<string, string> connRooms;
+    private object stateLock;
+
+    public CollabServer(string host, int port, CollabAuthGate authGate, CollabWalStore store) {
+        this.hub = new CollabRoomHub(authGate, store);
+        this.wsServer = new WebSocketServer(host, port);
+        this.activeConns = new Dictionary<string, WebSocketConnection>();
+        this.connRooms = new Dictionary<string, string>();
+        this.stateLock = new object();
+
+        this.wsServer.OnConnect(this.HandleConnect);
+        this.wsServer.OnContextMessage(this.HandleMessage);
+        this.wsServer.OnClose(this.HandleClose);
+    }
+
+    static string ConnIdOf(WebSocketConnection conn) {
+        if (conn == null) { return ""; }
+        return ((long)conn.sock).ToString();
+    }
+
+    async void HandleConnect(WebSocketConnection conn) {
+        string cid = CollabServer.ConnIdOf(conn);
+        if (cid == "") { return; }
+        lock (this.stateLock) {
+            this.activeConns[cid] = conn;
+        }
+    }
+
+    async string HandleMessage(WebSocketConnection conn, string message) {
+        string cid = CollabServer.ConnIdOf(conn);
+        if (cid == "") { return ""; }
+        long nowUnix = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+        string reply = "";
+        string bRoom = "";
+        string bMsg = "";
+        List<WebSocketConnection> targets = new List<WebSocketConnection>();
+
+        lock (this.stateLock) {
+            this.hub.HandleFrame(cid, message, nowUnix, out reply, out bRoom, out bMsg);
+            string boundRoom = "";
+            if (this.hub.connRoomKeys.TryGetValue(cid, out boundRoom) && boundRoom != "") {
+                this.connRooms[cid] = boundRoom;
+            }
+            if (bRoom != "" && bMsg != "") {
+                List<string> ids = this.connRooms.Keys;
+                for (int i = 0; i < ids.Count; i = i + 1) {
+                    string otherId = ids[i];
+                    if (otherId == cid) { continue; }
+                    string otherRoom = "";
+                    if (this.connRooms.TryGetValue(otherId, out otherRoom) && otherRoom == bRoom) {
+                        WebSocketConnection peer = null;
+                        if (this.activeConns.TryGetValue(otherId, out peer) && peer != null && peer.connected) {
+                            targets.Add(peer);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            try {
+                int _sent = await targets[i].SendAsync(bMsg);
+            } catch (Exception) { }
+        }
+        return reply;
+    }
+
+    async void HandleClose(WebSocketConnection conn) {
+        string cid = CollabServer.ConnIdOf(conn);
+        if (cid == "") { return; }
+        string bRoom = "";
+        string bMsg = "";
+        List<WebSocketConnection> targets = new List<WebSocketConnection>();
+
+        lock (this.stateLock) {
+            this.hub.Disconnect(cid, out bRoom, out bMsg);
+            this.activeConns.Remove(cid);
+            this.connRooms.Remove(cid);
+            if (bRoom != "" && bMsg != "") {
+                List<string> ids = this.connRooms.Keys;
+                for (int i = 0; i < ids.Count; i = i + 1) {
+                    string otherId = ids[i];
+                    string otherRoom = "";
+                    if (this.connRooms.TryGetValue(otherId, out otherRoom) && otherRoom == bRoom) {
+                        WebSocketConnection peer = null;
+                        if (this.activeConns.TryGetValue(otherId, out peer) && peer != null && peer.connected) {
+                            targets.Add(peer);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            try {
+                int _sent = await targets[i].SendAsync(bMsg);
+            } catch (Exception) { }
+        }
+    }
+
+    public async void StartAsync() {
+        await this.wsServer.Start();
+    }
+
+    public void Stop() {
+        if (this.wsServer != null) {
+            this.wsServer.Stop();
+        }
+    }
+
+    public void Dispose() {
+        if (this.wsServer != null) {
+            this.wsServer.Dispose();
+        }
+    }
+}

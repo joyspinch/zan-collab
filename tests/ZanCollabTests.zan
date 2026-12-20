@@ -1,0 +1,140 @@
+using System;
+using System.IO;
+using Zan.Account;
+using Zan.Collab;
+
+class ZanCollabTests {
+    static int failures = 0;
+
+    static void AssertTrue(bool cond, string label) {
+        if (!cond) {
+            Console.ErrorWriteLine("[FAIL] " + label);
+            ZanCollabTests.failures = ZanCollabTests.failures + 1;
+        }
+    }
+
+    static string MakeJwt(string uid, string name, string productId, string edition, string secret, long nowUnix) {
+        AccountSession s = new AccountSession();
+        s.userId = uid;
+        s.username = name;
+        s.displayName = name;
+        s.tenantId = 1;
+        AccountEntitlement ent = new AccountEntitlement();
+        ent.productId = productId;
+        ent.edition = edition;
+        ent.expiresUnix = nowUnix + 86400L * 30L;
+        s.PutEntitlement(ent);
+        return AccountJwtBridge.IssueCollabJwtHs256(s, productId, secret, 3600L, nowUnix);
+    }
+
+    static void TestAuthGateAndFailClosed() {
+        long now = 1766000000L;
+        string secret = "zan-collab-shared-jwt-secret-0123456789";
+
+        CollabAuthGate unconfigured = new CollabAuthGate();
+        CollabPrincipal p0 = null;
+        string err0 = "";
+        AssertTrue(!unconfigured.Authenticate("anything", "zan_mind", now, out p0, out err0), "auth gate fails closed by default");
+
+        CollabAuthGate gate = new CollabAuthGate();
+        gate.SetJwtSecret(secret);
+        gate.SetRequirePaidForWrite(true);
+
+        string proJwt = MakeJwt("u1", "Alice", "zan_mind", "pro", secret, now);
+        CollabPrincipal p1 = null;
+        string err1 = "";
+        AssertTrue(gate.Authenticate(proJwt, "zan_mind", now + 10L, out p1, out err1) && p1 != null && p1.canWrite && p1.role == "editor", "pro JWT gets editor write access");
+
+        CollabPrincipal pWrongAud = null;
+        string errAud = "";
+        AssertTrue(!gate.Authenticate(proJwt, "zan_cad", now + 10L, out pWrongAud, out errAud), "reject JWT issued for another product");
+
+        string freeJwt = MakeJwt("u2", "Bob", "zan_mind", "community", secret, now);
+        CollabPrincipal p2 = null;
+        string err2 = "";
+        AssertTrue(gate.Authenticate(freeJwt, "zan_mind", now + 10L, out p2, out err2) && p2 != null && !p2.canWrite && p2.role == "viewer", "community JWT downgraded to viewer when requirePaidForWrite=true");
+    }
+
+    static void TestMultiRoomHubAndPersistence() {
+        long now = 1766000000L;
+        string secret = "zan-collab-shared-jwt-secret-0123456789";
+        string tmpDir = Path.Combine("/tmp", "zan_collab_test_" + DateTime.GetCurrentUnixMilliseconds().ToString());
+
+        CollabAuthGate gate = new CollabAuthGate();
+        gate.SetJwtSecret(secret);
+        CollabWalStore store = new CollabWalStore(tmpDir);
+        CollabRoomHub hub = new CollabRoomHub(gate, store);
+
+        string jwtAlice = MakeJwt("u_alice", "Alice", "zan_cad", "pro", secret, now);
+        string jwtBob = MakeJwt("u_bob", "Bob", "zan_cad", "pro", secret, now);
+
+        CollabEnvelope join1 = new CollabEnvelope();
+        join1.type = "join";
+        join1.productId = "zan_cad";
+        join1.roomId = "drawing_01";
+        join1.token = jwtAlice;
+        string reply = "";
+        string bRoom = "";
+        string bJson = "";
+        hub.HandleFrame("c1", join1.ToJson(), now, out reply, out bRoom, out bJson);
+        CollabEnvelope sync1 = CollabEnvelope.FromJson(reply);
+        AssertTrue(sync1 != null && sync1.type == "sync" && sync1.revision == 0L && sync1.members.Count == 1, "alice joins cad room");
+
+        CollabEnvelope op1 = new CollabEnvelope();
+        op1.type = "op";
+        op1.clientSeq = 1L;
+        op1.opType = "cad.add_line";
+        op1.payloadJson = "{\"x1\":0,\"y1\":0,\"x2\":100,\"y2\":50}";
+        hub.HandleFrame("c1", op1.ToJson(), now + 1L, out reply, out bRoom, out bJson);
+        CollabEnvelope ack1 = CollabEnvelope.FromJson(reply);
+        CollabEnvelope bc1 = CollabEnvelope.FromJson(bJson);
+        AssertTrue(ack1 != null && ack1.type == "ack" && ack1.revision == 1L && !ack1.duplicate, "op1 assigned revision 1");
+        AssertTrue(bc1 != null && bc1.type == "op" && bc1.op != null && bc1.op.opType == "cad.add_line", "op1 broadcast payload preserved");
+
+        // Duplicate clientSeq retry must be idempotent
+        hub.HandleFrame("c1", op1.ToJson(), now + 2L, out reply, out bRoom, out bJson);
+        CollabEnvelope ackDup = CollabEnvelope.FromJson(reply);
+        AssertTrue(ackDup != null && ackDup.type == "ack" && ackDup.duplicate && ackDup.revision == 1L && bJson == "", "duplicate clientSeq idempotent");
+
+        // Bob joins and catches up op1
+        CollabEnvelope join2 = new CollabEnvelope();
+        join2.type = "join";
+        join2.productId = "zan_cad";
+        join2.roomId = "drawing_01";
+        join2.token = jwtBob;
+        join2.sinceRevision = 0L;
+        hub.HandleFrame("c2", join2.ToJson(), now + 3L, out reply, out bRoom, out bJson);
+        CollabEnvelope sync2 = CollabEnvelope.FromJson(reply);
+        AssertTrue(sync2 != null && sync2.type == "sync" && sync2.revision == 1L && sync2.ops.Count == 1 && sync2.members.Count == 2, "bob catches up op1 and sees 2 members");
+
+        // Simulate server restart: new hub reloads from WAL store
+        CollabRoomHub hub2 = new CollabRoomHub(gate, new CollabWalStore(tmpDir));
+        CollabRoom reloaded = hub2.GetOrLoadRoom("zan_cad", "drawing_01");
+        AssertTrue(reloaded.currentRevision == 1L && reloaded.opLog.Count == 1 && reloaded.opLog[0].opType == "cad.add_line", "WAL persistence restores room after restart");
+
+        // Compact snapshot and reload again
+        CollabEnvelope snap = new CollabEnvelope();
+        snap.type = "snapshot";
+        snap.clientSeq = 2L;
+        snap.snapshotJson = "{\"entities\":[{\"id\":\"L1\"}]}";
+        hub.HandleFrame("c1", snap.ToJson(), now + 4L, out reply, out bRoom, out bJson);
+        CollabRoomHub hub3 = new CollabRoomHub(gate, new CollabWalStore(tmpDir));
+        CollabRoom afterSnap = hub3.GetOrLoadRoom("zan_cad", "drawing_01");
+        AssertTrue(afterSnap.snapshotRevision == 1L && afterSnap.snapshotJson.IndexOf("L1") >= 0 && afterSnap.opLog.Count == 0, "snapshot compaction persists and clears WAL");
+
+        // Path traversal sanitization
+        AssertTrue(CollabWalStore.SanitizeSegment("../../etc/passwd").IndexOf("..") < 0, "path traversal sanitized");
+        AssertTrue(CollabWalStore.SanitizeSegment("..") == "", "dotdot segment rejected");
+    }
+
+    static int Main() {
+        ZanCollabTests.TestAuthGateAndFailClosed();
+        ZanCollabTests.TestMultiRoomHubAndPersistence();
+        if (ZanCollabTests.failures > 0) {
+            Console.ErrorWriteLine("[Zan.Collab] FAILED: " + ZanCollabTests.failures.ToString() + " assertions");
+            return 1;
+        }
+        Console.WriteLine("[Zan.Collab] PASS: all tests passed");
+        return 0;
+    }
+}

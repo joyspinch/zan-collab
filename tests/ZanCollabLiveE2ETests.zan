@@ -1,0 +1,102 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Account;
+using Zan.Collab;
+using Zan.Security.Cryptography;
+
+// 真实端到端联调测试：
+//   原生 ZanAccountServer (127.0.0.1:8789) 登录 + RS256 权益验签 + 产品级 collabJwt 签发
+//   -> 原生 Zan.Collab WebSocket 协同服务 (127.0.0.1:9641/ws) 双端实时房间同步（zan_mind / zan_cad / zan_ps）。
+class ZanCollabLiveE2ETests {
+    static int failures = 0;
+
+    static void AssertTrue(bool cond, string label) {
+        if (!cond) {
+            Console.ErrorWriteLine("[FAIL] " + label);
+            failures = failures + 1;
+        } else {
+            Console.WriteLine("[PASS] " + label);
+        }
+    }
+
+    static async void TestProductLiveSync(string authUrl, string wsUrl, string productId, string opType, string payloadJson, string tmpDir, RsaKey pubKey) {
+        AccountClient cli = new AccountClient(authUrl, productId, "dev-e2e-1");
+        AccountLoginResult login = await cli.LoginAsync("demo", "123456", "");
+        AssertTrue(login != null && login.ok && login.session != null, productId + ": login against native ZanAccountServer");
+        if (login == null || !login.ok || login.session == null) { return; }
+
+        AccountEntitlementClaims claims = AccountEntitlementToken.VerifyRs256(
+            login.session.entitlementToken, pubKey, login.session.userId, "", DateTime.GetCurrentUnixMilliseconds() / 1000L);
+        AssertTrue(claims != null && claims.valid, productId + ": RS256 entitlementToken verified");
+
+        AccountEntitlementVerifyResult vr = await AccountEntitlementGuard.CheckCommercialFeatureAsync(
+            login.session, productId, "collab", tmpDir, pubKey, true);
+        AssertTrue(vr != null && vr.allowed && vr.edition == "pro", productId + ": server verify collab=allowed (pro)");
+
+        string jwt = login.session.ResolveCollabBearer();
+        AssertTrue(jwt != "", productId + ": received product-scoped collabJwt");
+
+        string roomId = "e2e_" + productId + "_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        CollabLiveSession clientA = new CollabLiveSession(productId, roomId);
+        CollabLiveSession clientB = new CollabLiveSession(productId, roomId);
+        try {
+            bool okA = await clientA.ConnectAndJoinAsync(wsUrl, jwt, 0L);
+            AssertTrue(okA && clientA.IsLive(), productId + ": Client A joined live WebSocket room (" + clientA.lastError + ")");
+            bool okB = await clientB.ConnectAndJoinAsync(wsUrl, jwt, 0L);
+            AssertTrue(okB && clientB.IsLive(), productId + ": Client B joined live WebSocket room (" + clientB.lastError + ")");
+
+            if (okA && okB) {
+                long seq = await clientA.SendOpAsync(opType, payloadJson);
+                AssertTrue(seq > 0L, productId + ": Client A sent op over WebSocket");
+
+                bool received = false;
+                for (int attempt = 0; attempt < 5 && !received; attempt = attempt + 1) {
+                    List<CollabEnvelope> frames = await clientB.PollAsync(120, 8);
+                    for (int i = 0; i < frames.Count; i = i + 1) {
+                        CollabEnvelope f = frames[i];
+                        if (f != null && f.type == "op" && f.op != null && f.op.opType == opType) {
+                            received = true;
+                            break;
+                        }
+                    }
+                }
+                AssertTrue(received, productId + ": Client B received real-time broadcasted op over WebSocket");
+            }
+        } finally {
+            await clientA.DisconnectAsync();
+            await clientB.DisconnectAsync();
+        }
+    }
+
+    static async int Main() {
+        string authUrl = "http" + "://127.0.0.1:8789";
+        string wsUrl = "ws" + "://127.0.0.1:9641/ws";
+        string pubPem = File.ReadAllText("/tmp/zan_dev_entitlement_pub.pem");
+        RsaKey pubKey = RsaKey.FromPublicPem(pubPem);
+        AssertTrue(pubKey != null, "loaded RS256 public key PEM");
+
+        string tmpDir = Path.Combine("/tmp", "zan_e2e_live_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        Directory.CreateDirectoryRecursive(tmpDir);
+
+        await TestProductLiveSync(authUrl, wsUrl, "zan_mind", "mind.rename_topic", "{\"topicId\":\"root\",\"title\":\"实时协同导图\"}", tmpDir, pubKey);
+        await TestProductLiveSync(authUrl, wsUrl, "zan_cad", "cad.ensure_layer", "{\"name\":\"Wall\",\"color\":2}", tmpDir, pubKey);
+        await TestProductLiveSync(authUrl, wsUrl, "zan_ps", "ps.op.v1", "{\"kind\":\"ps.op.v1\",\"opKind\":\"layer.sync\",\"layerName\":\"主图层\",\"opacity\":100,\"detail\":\"ok\"}", tmpDir, pubKey);
+
+        AccountClient freeCli = new AccountClient(authUrl, "zan_ps", "dev-e2e-free");
+        AccountLoginResult freeLogin = await freeCli.LoginAsync("free", "123456", "");
+        AssertTrue(freeLogin != null && freeLogin.ok && freeLogin.session != null, "free user login succeeds");
+        if (freeLogin != null && freeLogin.session != null) {
+            AccountEntitlementVerifyResult fvr = await AccountEntitlementGuard.CheckCommercialFeatureAsync(
+                freeLogin.session, "zan_ps", "collab", tmpDir, pubKey, true);
+            AssertTrue(fvr != null && !fvr.allowed && fvr.edition == "community", "free user blocked from zan_ps collab (community)");
+        }
+
+        if (failures > 0) {
+            Console.ErrorWriteLine("[LiveE2E] FAILED: " + Convert.ToString(failures) + " assertions");
+            return 1;
+        }
+        Console.WriteLine("[LiveE2E] PASS: all live account + WebSocket collab tests passed");
+        return 0;
+    }
+}

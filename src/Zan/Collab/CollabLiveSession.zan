@@ -1,0 +1,188 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Collab;
+
+// 通用实时协同会话封装（领域无关）：
+//   - 解析 ws://host:port/path 连接地址；
+//   - 负责握手、携带 collabJwt 加入房间（join）、处理初始 sync 与追平 ops、增量发送 op、短超时轮询远端帧与优雅断开；
+//   - 供 ZanMind / ZanCAD / ZanPS / ZanOffice 等全部桌面应用复用。
+public class CollabLiveSession : IDisposable {
+    public CollabClient client;
+    public string productId;
+    public string roomId;
+    public string serverUrl;
+    public bool joined;
+    public int memberCount;
+    public long revision;
+    public string lastError;
+    public List<CollabOp> pendingCatchupOps;
+
+    public CollabLiveSession(string productId, string roomId) {
+        this.productId = productId == null ? "" : productId.Trim().ToLower();
+        this.roomId = (roomId == null || roomId.Trim() == "") ? "default" : roomId.Trim();
+        this.serverUrl = "";
+        this.client = null;
+        this.joined = false;
+        this.memberCount = 0;
+        this.revision = 0L;
+        this.lastError = "";
+        this.pendingCatchupOps = new List<CollabOp>();
+    }
+
+    public bool IsLive() {
+        return this.joined && this.client != null && this.client.IsConnected();
+    }
+
+    public static bool ParseWsUrl(string rawUrl, out string host, out int port, out string path) {
+        host = "127.0.0.1";
+        port = 9641;
+        path = "/ws";
+        if (rawUrl == null || rawUrl.Trim() == "") { return true; }
+        string u = rawUrl.Trim();
+        if (u.StartsWith("ws://")) { u = u.Substring(5); }
+        else if (u.StartsWith("wss://")) { u = u.Substring(6); port = 443; }
+        else if (u.StartsWith("http://")) { u = u.Substring(7); }
+        else if (u.StartsWith("https://")) { u = u.Substring(8); port = 443; }
+
+        int slash = u.IndexOf("/");
+        string hostPort = slash >= 0 ? u.Substring(0, slash) : u;
+        if (slash >= 0) {
+            path = u.Substring(slash);
+            if (path == "") { path = "/ws"; }
+        }
+        int colon = hostPort.LastIndexOf(":");
+        if (colon > 0) {
+            host = hostPort.Substring(0, colon).Trim();
+            string pStr = hostPort.Substring(colon + 1).Trim();
+            int parsed = 0;
+            if (int.TryParse(pStr, out parsed) && parsed > 0 && parsed <= 65535) {
+                port = parsed;
+            }
+        } else if (hostPort.Trim() != "") {
+            host = hostPort.Trim();
+        }
+        return host != "";
+    }
+
+    public async bool ConnectAndJoinAsync(string wsUrl, string bearerJwt, long sinceRevision) {
+        this.lastError = "";
+        this.joined = false;
+        this.pendingCatchupOps.Clear();
+        this.serverUrl = wsUrl == null ? "" : wsUrl.Trim();
+
+        if (bearerJwt == null || bearerJwt.Trim() == "") {
+            this.lastError = "缺少协同鉴权令牌（请先登录商业账户）";
+            return false;
+        }
+
+        string host = "127.0.0.1";
+        int port = 9641;
+        string path = "/ws";
+        CollabLiveSession.ParseWsUrl(this.serverUrl, out host, out port, out path);
+
+        if (this.client != null) {
+            this.client.Dispose();
+            this.client = null;
+        }
+
+        this.client = new CollabClient(this.productId, this.roomId);
+        bool ok = false;
+        try {
+            ok = await this.client.ConnectAsync(host, port, path);
+        } catch (Exception ex) {
+            this.lastError = "无法连接协同服务 (" + host + ":" + Convert.ToString(port) + "): " + ex.Message;
+            this.client.Dispose();
+            this.client = null;
+            return false;
+        }
+        if (!ok) {
+            this.lastError = "无法连接协同服务 (" + host + ":" + Convert.ToString(port) + ")";
+            this.client.Dispose();
+            this.client = null;
+            return false;
+        }
+
+        await this.client.JoinAsync(bearerJwt.Trim(), sinceRevision);
+
+        CollabEnvelope first = await this.client.RecvFrameAsync(2000);
+        if (first == null) {
+            this.lastError = "协同服务握手超时";
+            await this.DisconnectAsync();
+            return false;
+        }
+        if (first.type == "error") {
+            this.lastError = (first.errorMessage != null && first.errorMessage != "")
+                ? first.errorMessage
+                : ("协同鉴权失败: " + first.errorCode);
+            await this.DisconnectAsync();
+            return false;
+        }
+        if (first.type == "sync") {
+            this.joined = true;
+            this.revision = first.revision;
+            this.memberCount = first.members != null ? first.members.Count : 1;
+            if (first.ops != null) {
+                for (int i = 0; i < first.ops.Count; i = i + 1) {
+                    if (first.ops[i] != null) {
+                        this.pendingCatchupOps.Add(first.ops[i]);
+                    }
+                }
+            }
+            return true;
+        }
+
+        this.joined = true;
+        this.revision = first.revision;
+        this.memberCount = 1;
+        return true;
+    }
+
+    public async long SendOpAsync(string opType, string payloadJson) {
+        if (!this.IsLive()) { return 0L; }
+        return await this.client.SendOpAsync(opType, payloadJson);
+    }
+
+    public async List<CollabEnvelope> PollAsync(int timeoutMs, int maxFrames) {
+        List<CollabEnvelope> frames = new List<CollabEnvelope>();
+        if (!this.IsLive()) { return frames; }
+        int limit = maxFrames > 0 ? maxFrames : 8;
+        int wait = timeoutMs > 0 ? timeoutMs : 15;
+        for (int i = 0; i < limit; i = i + 1) {
+            CollabEnvelope env = await this.client.RecvFrameAsync(i == 0 ? wait : 2);
+            if (env == null) { break; }
+            if (env.revision > this.revision) { this.revision = env.revision; }
+            if (env.members != null && env.members.Count > 0) {
+                this.memberCount = env.members.Count;
+            }
+            if (env.type == "error") {
+                this.lastError = env.errorMessage != null ? env.errorMessage : env.errorCode;
+            }
+            frames.Add(env);
+        }
+        return frames;
+    }
+
+    public async void DisconnectAsync() {
+        this.joined = false;
+        if (this.client != null) {
+            try {
+                if (this.client.IsConnected()) {
+                    await this.client.LeaveAsync();
+                    await this.client.CloseAsync();
+                }
+            } catch (Exception) {
+            }
+            this.client.Dispose();
+            this.client = null;
+        }
+    }
+
+    public void Dispose() {
+        this.joined = false;
+        if (this.client != null) {
+            this.client.Dispose();
+            this.client = null;
+        }
+    }
+}
