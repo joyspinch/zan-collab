@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Zan.Json;
 
 namespace Zan.Collab;
 
@@ -109,10 +110,20 @@ public class CollabRoom {
         return outList;
     }
 
+    public bool ApplyOp<T>(CollabPrincipal principal, long clientSeq, string opType, T payload, long nowUnix,
+        out CollabOp assignedOp, out bool duplicate) {
+        string json = (object)payload == null ? "{}" : Json.Serialize<T>(payload);
+        return this.ApplyOp(principal, clientSeq, opType, json, nowUnix, out assignedOp, out duplicate);
+    }
+
     public void CompactSnapshot(string snapJson) {
         this.snapshotJson = snapJson == null ? "" : snapJson;
         this.snapshotRevision = this.currentRevision;
         this.opLog.Clear();
+    }
+
+    public void CompactSnapshot<T>(T snapshot) {
+        this.CompactSnapshot((object)snapshot == null ? "" : Json.Serialize<T>(snapshot));
     }
 
     public void UpdatePresence(CollabPresence presence) {
@@ -126,11 +137,10 @@ public class CollabRoom {
     }
 
     public List<CollabPresence> MemberList() {
-        List<CollabPresence> list = new List<CollabPresence>();
-        List<string> keys = this.members.Keys;
-        for (int i = 0; i < keys.Count; i = i + 1) {
+        List<CollabPresence> list = new List<CollabPresence>(this.members.Count);
+        foreach (string mk in this.members) {
             CollabPresence p = null;
-            if (this.members.TryGetValue(keys[i], out p) && p != null) {
+            if (this.members.TryGetValue(mk, out p) && p != null) {
                 list.Add(p);
             }
         }

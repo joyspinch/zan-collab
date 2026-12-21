@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text;
 using Zan.Json;
 
 namespace Zan.Collab;
@@ -14,28 +13,25 @@ public class CollabWalStore {
         this.rootDir = rootDir == null ? "" : rootDir.Trim().Replace("\\", "/");
     }
 
-    // 严格清洗路径段，阻断路径穿越（.. / \ 及控制字符）。
+    // 严格清洗路径段，阻断路径穿越（.. / \ 及控制字符），单缓冲零逐字符分配。
     public static string SanitizeSegment(string seg) {
         if (seg == null) { return ""; }
         string s = seg.Trim();
-        if (s == "" || s == "." || s == "..") { return ""; }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < s.Length; i = i + 1) {
+        int n = s.Length;
+        if (n == 0 || s == "." || s == "..") { return ""; }
+        byte[] buf = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
             int c = s[i] & 255;
             bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
                 || c == 45 || c == 95 || c == 46;
-            if (ok) {
-                sb.Append(s.Substring(i, 1));
+            if (ok && c == 46 && i > 0 && buf[i - 1] == 46) {
+                buf[i] = 95;
             } else {
-                sb.Append("_");
+                buf[i] = ok ? (byte)c : (byte)95;
             }
         }
-        string cleaned = sb.ToString();
-        while (cleaned.IndexOf("..") >= 0) {
-            cleaned = cleaned.Replace("..", "_");
-        }
-        if (cleaned == "" || cleaned == ".") { return ""; }
-        return cleaned;
+        string cleaned = buf.ToStr(0, n);
+        return (cleaned == "" || cleaned == ".") ? "" : cleaned;
     }
 
     string RoomDir(string productId, string roomId) {
@@ -55,8 +51,7 @@ public class CollabWalStore {
                 Directory.CreateDirectoryRecursive(dir);
             }
             string walPath = Path.Combine(dir, "ops.wal").Replace("\\", "/");
-            string line = op.ToJson() + "\n";
-            File.AppendAllText(walPath, line);
+            File.AppendAllText(walPath, op.ToJson() + "\n");
             return true;
         } catch (Exception) {
             return false;
@@ -70,12 +65,13 @@ public class CollabWalStore {
             if (!Directory.Exists(dir)) {
                 Directory.CreateDirectoryRecursive(dir);
             }
-            JsonValue obj = JsonValue.NewObject();
-            obj.PutInt("revision", revision);
-            obj.PutStr("snapshotJson", snapshotJson == null ? "" : snapshotJson);
+            string json = new JsonWriter().Obj()
+                .Set("revision", revision)
+                .Set("snapshotJson", snapshotJson == null ? "" : snapshotJson)
+                .EndObj().ToJson();
             string snapPath = Path.Combine(dir, "state.snap.json").Replace("\\", "/");
             string tmpPath = snapPath + ".tmp";
-            File.WriteAllText(tmpPath, obj.ToJson() + "\n");
+            File.WriteAllText(tmpPath, json + "\n");
             File.Move(tmpPath, snapPath, true);
 
             // 快照落盘后清空已压缩的旧 WAL。
@@ -97,11 +93,10 @@ public class CollabWalStore {
         try {
             string snapPath = Path.Combine(dir, "state.snap.json").Replace("\\", "/");
             if (File.Exists(snapPath)) {
-                string rawSnap = File.ReadAllText(snapPath);
-                JsonValue obj = JsonValue.Parse(rawSnap);
-                if (obj != null && obj.IsObject()) {
-                    snapshotRevision = obj.Long("revision", 0L);
-                    snapshotJson = obj.Str("snapshotJson", "");
+                JsonDoc doc = JsonDoc.Parse(File.ReadAllText(snapPath));
+                if (doc != null && doc.root >= 0 && doc.KindAt(doc.root) == 5) {
+                    snapshotRevision = doc.Long(doc.root, "revision", 0L);
+                    snapshotJson = doc.Str(doc.root, "snapshotJson", "");
                     found = true;
                 }
             }

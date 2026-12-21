@@ -221,9 +221,7 @@ public class CollabRoomHub {
         if (!this.rooms.TryGetValue(roomKey, out room) || room == null) { return; }
         // 若同一用户还有其他活跃连接在同一房间，不提前移除其在线状态
         bool stillInRoom = false;
-        List<string> cids = this.connRoomKeys.Keys;
-        for (int i = 0; i < cids.Count; i = i + 1) {
-            string otherCid = cids[i];
+        foreach (string otherCid in this.connRoomKeys) {
             string otherRoom = "";
             if (this.connRoomKeys.TryGetValue(otherCid, out otherRoom) && otherRoom == roomKey) {
                 CollabPrincipal otherP = null;

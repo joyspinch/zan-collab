@@ -1,4 +1,5 @@
 using System;
+using Zan.Json;
 using Zan.Net.WebSocket;
 using Zan.Net.WebSocket.Secure;
 
@@ -78,6 +79,18 @@ public class CollabClient : IDisposable {
         if (!this.IsConnected()) { return 0L; }
         this.nextSeq = this.nextSeq + 1L;
         return await this.SendOpWithSeqAsync(this.nextSeq, opType, payloadJson) ? this.nextSeq : 0L;
+    }
+
+    public async long SendOpAsync<T>(string opType, T payload) {
+        return await this.SendOpAsync(opType, (object)payload == null ? "{}" : Json.Serialize<T>(payload));
+    }
+
+    public async bool SendOpWithSeqAsync<T>(long seq, string opType, T payload) {
+        return await this.SendOpWithSeqAsync(seq, opType, (object)payload == null ? "{}" : Json.Serialize<T>(payload));
+    }
+
+    public async void SendSnapshotAsync<T>(T snapshot) {
+        await this.SendSnapshotAsync((object)snapshot == null ? "{}" : Json.Serialize<T>(snapshot));
     }
 
     public async bool SendOpWithSeqAsync(long seq, string opType, string payloadJson) {

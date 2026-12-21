@@ -53,9 +53,7 @@ public class CollabServer : IDisposable {
                 this.connRooms[cid] = boundRoom;
             }
             if (bRoom != "" && bMsg != "") {
-                List<string> ids = this.connRooms.Keys;
-                for (int i = 0; i < ids.Count; i = i + 1) {
-                    string otherId = ids[i];
+                foreach (string otherId in this.connRooms) {
                     if (otherId == cid) { continue; }
                     string otherRoom = "";
                     if (this.connRooms.TryGetValue(otherId, out otherRoom) && otherRoom == bRoom) {
@@ -88,9 +86,7 @@ public class CollabServer : IDisposable {
             this.activeConns.Remove(cid);
             this.connRooms.Remove(cid);
             if (bRoom != "" && bMsg != "") {
-                List<string> ids = this.connRooms.Keys;
-                for (int i = 0; i < ids.Count; i = i + 1) {
-                    string otherId = ids[i];
+                foreach (string otherId in this.connRooms) {
                     string otherRoom = "";
                     if (this.connRooms.TryGetValue(otherId, out otherRoom) && otherRoom == bRoom) {
                         WebSocketConnection peer = null;

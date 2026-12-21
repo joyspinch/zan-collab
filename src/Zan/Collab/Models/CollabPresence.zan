@@ -23,28 +23,28 @@ public class CollabPresence {
         this.updatedUnix = 0L;
     }
 
-    public JsonValue ToJsonValue() {
-        JsonValue obj = JsonValue.NewObject();
-        obj.PutStr("userId", this.userId == null ? "" : this.userId);
-        obj.PutStr("displayName", this.displayName == null ? "" : this.displayName);
-        obj.PutStr("role", this.role == null ? "editor" : this.role);
-        obj.PutStr("colorHex", this.colorHex == null || this.colorHex == "" ? "#3B82F6" : this.colorHex);
-        obj.PutStr("cursorJson", this.cursorJson == null || this.cursorJson == "" ? "{}" : this.cursorJson);
-        obj.PutStr("selectionJson", this.selectionJson == null || this.selectionJson == "" ? "{}" : this.selectionJson);
-        obj.PutInt("updatedUnix", this.updatedUnix);
-        return obj;
+    public void WriteJson(JsonWriter w) {
+        w.Obj()
+            .Set("userId", this.userId == null ? "" : this.userId)
+            .Set("displayName", this.displayName == null ? "" : this.displayName)
+            .Set("role", this.role == null ? "editor" : this.role)
+            .Set("colorHex", this.colorHex == null || this.colorHex == "" ? "#3B82F6" : this.colorHex)
+            .Set("cursorJson", this.cursorJson == null || this.cursorJson == "" ? "{}" : this.cursorJson)
+            .Set("selectionJson", this.selectionJson == null || this.selectionJson == "" ? "{}" : this.selectionJson)
+            .Set("updatedUnix", this.updatedUnix)
+            .EndObj();
     }
 
-    public static CollabPresence FromJsonValue(JsonValue obj) {
-        if (obj == null || !obj.IsObject()) { return null; }
+    public static CollabPresence FromDoc(JsonDoc doc, int slot) {
+        if (doc == null || slot < 0 || doc.KindAt(slot) != 5) { return null; }
         CollabPresence p = new CollabPresence();
-        p.userId = obj.Str("userId", "").Trim();
-        p.displayName = obj.Str("displayName", "").Trim();
-        p.role = obj.Str("role", "editor").Trim();
-        p.colorHex = obj.Str("colorHex", "#3B82F6").Trim();
-        p.cursorJson = obj.Str("cursorJson", "{}");
-        p.selectionJson = obj.Str("selectionJson", "{}");
-        p.updatedUnix = obj.Long("updatedUnix", 0L);
+        p.userId = doc.Str(slot, "userId", "").Trim();
+        p.displayName = doc.Str(slot, "displayName", "").Trim();
+        p.role = doc.Str(slot, "role", "editor").Trim();
+        p.colorHex = doc.Str(slot, "colorHex", "#3B82F6").Trim();
+        p.cursorJson = doc.Str(slot, "cursorJson", "{}");
+        p.selectionJson = doc.Str(slot, "selectionJson", "{}");
+        p.updatedUnix = doc.Long(slot, "updatedUnix", 0L);
         return p;
     }
 }

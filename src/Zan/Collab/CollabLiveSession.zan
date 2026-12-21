@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using Zan.Json;
 
 namespace Zan.Collab;
 
@@ -54,9 +55,9 @@ public class CollabLiveSession : IDisposable {
     private long nextClientSeq;
     private int reconnectAttempts;
     private int pongCount;
-    private List<CollabQueuedOutboundOp> outboundOps;
+    private Queue<CollabQueuedOutboundOp> outboundOps;
     private CollabPresence pendingPresence;
-    private List<CollabEnvelope> inboundFrames;
+    private Queue<CollabEnvelope> inboundFrames;
     private CollabClient bgActiveClient;
     private Action wakeupCallback;
 
@@ -86,9 +87,9 @@ public class CollabLiveSession : IDisposable {
         this.nextClientSeq = 0L;
         this.reconnectAttempts = 0;
         this.pongCount = 0;
-        this.outboundOps = new List<CollabQueuedOutboundOp>();
+        this.outboundOps = new Queue<CollabQueuedOutboundOp>();
         this.pendingPresence = null;
-        this.inboundFrames = new List<CollabEnvelope>();
+        this.inboundFrames = new Queue<CollabEnvelope>();
         this.bgActiveClient = null;
         this.wakeupCallback = null;
     }
@@ -123,7 +124,7 @@ public class CollabLiveSession : IDisposable {
 
     public int PendingOutboundCount() {
         this.ioLock.WaitOne();
-        int cnt = this.outboundOps.Count;
+        int cnt = this.outboundOps.Count();
         this.ioLock.ReleaseMutex();
         return cnt;
     }
@@ -216,18 +217,22 @@ public class CollabLiveSession : IDisposable {
         string cleanPayload = (payloadJson == null || payloadJson == "") ? "{}" : payloadJson;
 
         this.ioLock.WaitOne();
-        if (!this.bgRunning && !this.IsLive()) {
+        if (!this.bgRunning && !(this.joined && this.client != null && this.client.IsConnected())) {
             this.ioLock.ReleaseMutex();
             return 0L;
         }
-        if (this.outboundOps.Count >= this.maxOutboundQueue) {
-            this.outboundOps.RemoveAt(0);
+        if (this.outboundOps.Count() >= this.maxOutboundQueue) {
+            this.outboundOps.Dequeue();
         }
         this.nextClientSeq = this.nextClientSeq + 1L;
         long seq = this.nextClientSeq;
-        this.outboundOps.Add(new CollabQueuedOutboundOp(seq, cleanType, cleanPayload));
+        this.outboundOps.Enqueue(new CollabQueuedOutboundOp(seq, cleanType, cleanPayload));
         this.ioLock.ReleaseMutex();
         return seq;
+    }
+
+    public long EnqueueOp<T>(string opType, T payload) {
+        return this.EnqueueOp(opType, (object)payload == null ? "{}" : Json.Serialize<T>(payload));
     }
 
     // 非阻塞更新本地协作者光标/选区状态（自动合并高频移动，不积压帧）。
@@ -246,9 +251,10 @@ public class CollabLiveSession : IDisposable {
     // UI 主线程零阻塞排空后台收到的全部远端帧（sync / op / presence / ack / error），并同步更新成员快照与版本号。
     public List<CollabEnvelope> DrainInbound() {
         this.ioLock.WaitOne();
-        List<CollabEnvelope> batch = this.inboundFrames;
-        if (batch.Count > 0) {
-            this.inboundFrames = new List<CollabEnvelope>();
+        int n = this.inboundFrames.Count();
+        List<CollabEnvelope> batch = new List<CollabEnvelope>(n);
+        while (!this.inboundFrames.IsEmpty()) {
+            batch.Add(this.inboundFrames.Dequeue());
         }
         int curState = this.connState;
         this.ioLock.ReleaseMutex();
@@ -305,7 +311,7 @@ public class CollabLiveSession : IDisposable {
         this.ioLock.WaitOne();
         bool bg = this.bgRunning;
         int st = this.connState;
-        int pending = this.outboundOps.Count;
+        int pending = this.outboundOps.Count();
         this.ioLock.ReleaseMutex();
 
         if (!bg && !this.joined) {
@@ -330,7 +336,7 @@ public class CollabLiveSession : IDisposable {
         this.ioLock.WaitOne();
         bool bg = this.bgRunning;
         int st = this.connState;
-        int pending = this.outboundOps.Count;
+        int pending = this.outboundOps.Count();
         int attempts = this.reconnectAttempts;
         string err = this.lastError;
         this.ioLock.ReleaseMutex();
@@ -410,10 +416,10 @@ public class CollabLiveSession : IDisposable {
 
     void QueueInboundLocked(CollabEnvelope env) {
         if (env == null) { return; }
-        if (this.inboundFrames.Count >= 2048) {
-            this.inboundFrames.RemoveAt(0);
+        if (this.inboundFrames.Count() >= 2048) {
+            this.inboundFrames.Dequeue();
         }
-        this.inboundFrames.Add(env);
+        this.inboundFrames.Enqueue(env);
     }
 
     static int ComputeBackoffMs(int baseDelayMs, int maxDelayMs, long seed) {
@@ -444,8 +450,8 @@ public class CollabLiveSession : IDisposable {
             this.ioLock.WaitOne();
             activeMatch = (this.bgActiveClient == cli && this.connState == CollabLiveSession.StateLive);
             if (activeMatch) {
-                if (this.outboundOps.Count > 0) {
-                    nextOp = this.outboundOps[0];
+                if (!this.outboundOps.IsEmpty()) {
+                    nextOp = this.outboundOps.Peek();
                 }
                 if (this.pendingPresence != null) {
                     nextPres = this.pendingPresence;
@@ -463,8 +469,8 @@ public class CollabLiveSession : IDisposable {
                     break;
                 }
                 this.ioLock.WaitOne();
-                if (this.outboundOps.Count > 0 && this.outboundOps[0].seq == nextOp.seq) {
-                    this.outboundOps.RemoveAt(0);
+                if (!this.outboundOps.IsEmpty() && this.outboundOps.Peek().seq == nextOp.seq) {
+                    this.outboundOps.Dequeue();
                 }
                 this.ioLock.ReleaseMutex();
                 continue;
@@ -758,6 +764,10 @@ public class CollabLiveSession : IDisposable {
         }
         if (!this.IsLive()) { return 0L; }
         return await this.client.SendOpAsync(opType, payloadJson);
+    }
+
+    public async long SendOpAsync<T>(string opType, T payload) {
+        return await this.SendOpAsync(opType, (object)payload == null ? "{}" : Json.Serialize<T>(payload));
     }
 
     public async List<CollabEnvelope> PollAsync(int timeoutMs, int maxFrames) {

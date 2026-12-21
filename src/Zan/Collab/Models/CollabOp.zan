@@ -27,43 +27,66 @@ public class CollabOp {
         this.payloadJson = "{}";
     }
 
-    public JsonValue ToJsonValue() {
-        JsonValue obj = JsonValue.NewObject();
-        obj.PutInt("revision", this.revision);
-        obj.PutStr("roomId", this.roomId == null ? "" : this.roomId);
-        obj.PutStr("productId", this.productId == null ? "" : this.productId);
-        obj.PutStr("authorId", this.authorId == null ? "" : this.authorId);
-        obj.PutStr("authorName", this.authorName == null ? "" : this.authorName);
-        obj.PutInt("clientSeq", this.clientSeq);
-        obj.PutInt("timestampUnix", this.timestampUnix);
-        obj.PutStr("opType", this.opType == null ? "" : this.opType);
-        obj.PutStr("payloadJson", this.payloadJson == null || this.payloadJson == "" ? "{}" : this.payloadJson);
-        return obj;
+    public void WriteJson(JsonWriter w) {
+        w.Obj()
+            .Set("revision", this.revision)
+            .Set("roomId", this.roomId == null ? "" : this.roomId)
+            .Set("productId", this.productId == null ? "" : this.productId)
+            .Set("authorId", this.authorId == null ? "" : this.authorId)
+            .Set("authorName", this.authorName == null ? "" : this.authorName)
+            .Set("clientSeq", this.clientSeq)
+            .Set("timestampUnix", this.timestampUnix)
+            .Set("opType", this.opType == null ? "" : this.opType)
+            .Set("payloadJson", this.payloadJson == null || this.payloadJson == "" ? "{}" : this.payloadJson)
+            .EndObj();
     }
 
     public string ToJson() {
-        return this.ToJsonValue().ToJson();
+        JsonWriter w = new JsonWriter();
+        this.WriteJson(w);
+        return w.ToJson();
     }
 
-    public static CollabOp FromJsonValue(JsonValue obj) {
-        if (obj == null || !obj.IsObject()) { return null; }
+    public static CollabOp Create<T>(string opType, T payload) {
         CollabOp op = new CollabOp();
-        op.revision = obj.Long("revision", 0L);
-        op.roomId = obj.Str("roomId", "").Trim();
-        op.productId = obj.Str("productId", "").Trim().ToLower();
-        op.authorId = obj.Str("authorId", "").Trim();
-        op.authorName = obj.Str("authorName", "").Trim();
-        op.clientSeq = obj.Long("clientSeq", 0L);
-        op.timestampUnix = obj.Long("timestampUnix", 0L);
-        op.opType = obj.Str("opType", "").Trim();
-        op.payloadJson = obj.Str("payloadJson", "{}");
+        op.opType = opType == null ? "" : opType.Trim();
+        op.payloadJson = (object)payload == null ? "{}" : Json.Serialize<T>(payload);
+        return op;
+    }
+
+    public T Payload<T>() {
+        return Json.Deserialize<T>(this.payloadJson == null || this.payloadJson == "" ? "{}" : this.payloadJson);
+    }
+
+    public bool TryPayload<T>(out T value) {
+        return Json.TryDeserialize<T>(this.payloadJson == null ? "" : this.payloadJson, out value);
+    }
+
+    public JsonDoc PayloadDoc() {
+        return JsonDoc.Parse(this.payloadJson == null || this.payloadJson == "" ? "{}" : this.payloadJson);
+    }
+
+    public static CollabOp FromDoc(JsonDoc doc, int slot) {
+        if (doc == null || slot < 0 || doc.KindAt(slot) != 5) { return null; }
+        CollabOp op = new CollabOp();
+        op.revision = doc.Long(slot, "revision", 0L);
+        op.roomId = doc.Str(slot, "roomId", "").Trim();
+        op.productId = doc.Str(slot, "productId", "").Trim().ToLower();
+        op.authorId = doc.Str(slot, "authorId", "").Trim();
+        op.authorName = doc.Str(slot, "authorName", "").Trim();
+        op.clientSeq = doc.Long(slot, "clientSeq", 0L);
+        op.timestampUnix = doc.Long(slot, "timestampUnix", 0L);
+        op.opType = doc.Str(slot, "opType", "").Trim();
+        op.payloadJson = doc.Str(slot, "payloadJson", "{}");
         return op;
     }
 
     public static CollabOp FromJson(string raw) {
         if (raw == null || raw.Trim() == "") { return null; }
-        JsonValue v = null;
-        try { v = JsonValue.Parse(raw); } catch (Exception) { return null; }
-        return CollabOp.FromJsonValue(v);
+        try {
+            return JsonDoc.ParseScoped<CollabOp>(raw, doc => CollabOp.FromDoc(doc, doc.root));
+        } catch (Exception) {
+            return null;
+        }
     }
 }
