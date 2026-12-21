@@ -3,7 +3,7 @@ namespace_root = "Zan.Collab"
 version = "1.0.0"
 description = "Domain-agnostic real-time collaboration engine, multi-room authority hub, WAL+Snapshot persistence, WebSocket server/client, and Zan.Account JWT auth gate for ZanOffice, ZanMind, ZanCAD, and ZanPS"
 author = "Zan Team"
-license = "MIT"
+license = "LicenseRef-Zan-MIT-Custom"
 capabilities = ["File", "Net"]
 
 [dependencies]
