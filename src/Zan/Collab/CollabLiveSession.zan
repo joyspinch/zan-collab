@@ -1,13 +1,34 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Zan.Collab;
 
-// 通用实时协同会话封装（领域无关）：
-//   - 解析 ws://host:port/path 连接地址；
-//   - 负责握手、携带 collabJwt 加入房间（join）、处理初始 sync 与追平 ops、增量发送 op、短超时轮询远端帧与优雅断开；
-//   - 供 ZanMind / ZanCAD / ZanPS / ZanOffice 等全部桌面应用复用。
+class CollabQueuedOutboundOp {
+    public long seq;
+    public string opType;
+    public string payloadJson;
+
+    public CollabQueuedOutboundOp(long seq, string opType, string payloadJson) {
+        this.seq = seq;
+        this.opType = opType == null ? "" : opType;
+        this.payloadJson = payloadJson == null ? "{}" : payloadJson;
+    }
+}
+
+// 通用实时协同会话封装（领域无关，同时支持测试直连模式与桌面 GUI 后台全双工非阻塞线程模式）：
+//   - 支持 ws:// 与 wss://（TLS）双协议解析与握手；
+//   - 后台线程模式（StartBackground）：独立工作线程负责建连、入房追平、15s 心跳探测、指数退避抖动自动重连、
+//     离线出站队列幂等重放与节流 Presence 光标/选区广播，收到远端帧立即通过 wakeup 回调唤醒 UI 主线程；
+//   - 主线程调用 EnqueueOp / UpdateLocalPresence / DrainInbound 全程零网络 IO、微秒级返回，彻底杜绝窗口卡顿。
+[ThreadSafe]
 public class CollabLiveSession : IDisposable {
+    public const int StateDisconnected = 0;
+    public const int StateConnecting = 1;
+    public const int StateLive = 2;
+    public const int StateReconnecting = 3;
+    public const int StateAuthError = 4;
+
     public CollabClient client;
     public string productId;
     public string roomId;
@@ -17,6 +38,27 @@ public class CollabLiveSession : IDisposable {
     public long revision;
     public string lastError;
     public List<CollabOp> pendingCatchupOps;
+    public List<CollabPresence> onlineMembers;
+
+    public int heartbeatIntervalMs;
+    public int heartbeatTimeoutMs;
+    public int maxReconnectDelayMs;
+    public int maxOutboundQueue;
+
+    private Mutex ioLock;
+    private int connState;
+    private bool bgRunning;
+    private bool stopRequested;
+    private bool workerExited;
+    private string bgJwt;
+    private long nextClientSeq;
+    private int reconnectAttempts;
+    private int pongCount;
+    private List<CollabQueuedOutboundOp> outboundOps;
+    private CollabPresence pendingPresence;
+    private List<CollabEnvelope> inboundFrames;
+    private CollabClient bgActiveClient;
+    private Action wakeupCallback;
 
     public CollabLiveSession(string productId, string roomId) {
         this.productId = productId == null ? "" : productId.Trim().ToLower();
@@ -28,22 +70,87 @@ public class CollabLiveSession : IDisposable {
         this.revision = 0L;
         this.lastError = "";
         this.pendingCatchupOps = new List<CollabOp>();
+        this.onlineMembers = new List<CollabPresence>();
+
+        this.heartbeatIntervalMs = 15000;
+        this.heartbeatTimeoutMs = 12000;
+        this.maxReconnectDelayMs = 12000;
+        this.maxOutboundQueue = 512;
+
+        this.ioLock = new Mutex();
+        this.connState = CollabLiveSession.StateDisconnected;
+        this.bgRunning = false;
+        this.stopRequested = false;
+        this.workerExited = true;
+        this.bgJwt = "";
+        this.nextClientSeq = 0L;
+        this.reconnectAttempts = 0;
+        this.pongCount = 0;
+        this.outboundOps = new List<CollabQueuedOutboundOp>();
+        this.pendingPresence = null;
+        this.inboundFrames = new List<CollabEnvelope>();
+        this.bgActiveClient = null;
+        this.wakeupCallback = null;
     }
 
     public bool IsLive() {
+        this.ioLock.WaitOne();
+        bool bg = this.bgRunning;
+        int st = this.connState;
+        this.ioLock.ReleaseMutex();
+        if (bg) {
+            return st == CollabLiveSession.StateLive;
+        }
         return this.joined && this.client != null && this.client.IsConnected();
     }
 
+    public bool IsActiveOrReconnecting() {
+        this.ioLock.WaitOne();
+        bool active = this.bgRunning && (this.connState == CollabLiveSession.StateConnecting
+            || this.connState == CollabLiveSession.StateLive
+            || this.connState == CollabLiveSession.StateReconnecting);
+        this.ioLock.ReleaseMutex();
+        if (active) { return true; }
+        return this.IsLive();
+    }
+
+    public int GetState() {
+        this.ioLock.WaitOne();
+        int st = this.connState;
+        this.ioLock.ReleaseMutex();
+        return st;
+    }
+
+    public int PendingOutboundCount() {
+        this.ioLock.WaitOne();
+        int cnt = this.outboundOps.Count;
+        this.ioLock.ReleaseMutex();
+        return cnt;
+    }
+
+    public int PongCount() {
+        this.ioLock.WaitOne();
+        int cnt = this.pongCount;
+        this.ioLock.ReleaseMutex();
+        return cnt;
+    }
+
     public static bool ParseWsUrl(string rawUrl, out string host, out int port, out string path) {
+        bool tls = false;
+        return CollabLiveSession.ParseWsUrlWithTls(rawUrl, out tls, out host, out port, out path);
+    }
+
+    public static bool ParseWsUrlWithTls(string rawUrl, out bool useTls, out string host, out int port, out string path) {
+        useTls = false;
         host = "127.0.0.1";
         port = 9641;
         path = "/ws";
         if (rawUrl == null || rawUrl.Trim() == "") { return true; }
         string u = rawUrl.Trim();
         if (u.StartsWith("ws://")) { u = u.Substring(5); }
-        else if (u.StartsWith("wss://")) { u = u.Substring(6); port = 443; }
+        else if (u.StartsWith("wss://")) { u = u.Substring(6); useTls = true; port = 443; }
         else if (u.StartsWith("http://")) { u = u.Substring(7); }
-        else if (u.StartsWith("https://")) { u = u.Substring(8); port = 443; }
+        else if (u.StartsWith("https://")) { u = u.Substring(8); useTls = true; port = 443; }
 
         int slash = u.IndexOf("/");
         string hostPort = slash >= 0 ? u.Substring(0, slash) : u;
@@ -65,10 +172,511 @@ public class CollabLiveSession : IDisposable {
         return host != "";
     }
 
+    // ==================== 后台全双工非阻塞模式（桌面 GUI 首选） ====================
+
+    public bool StartBackground(string wsUrl, string bearerJwt, long initialRevision, Action wakeup) {
+        this.StopBackground();
+        string jwt = bearerJwt == null ? "" : bearerJwt.Trim();
+        this.serverUrl = (wsUrl == null || wsUrl.Trim() == "") ? "ws://127.0.0.1:9641/ws" : wsUrl.Trim();
+        if (jwt == "") {
+            this.ioLock.WaitOne();
+            this.connState = CollabLiveSession.StateAuthError;
+            this.lastError = "缺少协同鉴权令牌（请先登录商业账户）";
+            this.ioLock.ReleaseMutex();
+            return false;
+        }
+
+        this.ioLock.WaitOne();
+        this.bgJwt = jwt;
+        this.revision = initialRevision >= 0L ? initialRevision : 0L;
+        this.lastError = "";
+        this.joined = false;
+        this.memberCount = 0;
+        this.onlineMembers.Clear();
+        this.pendingCatchupOps.Clear();
+        this.outboundOps.Clear();
+        this.pendingPresence = null;
+        this.inboundFrames.Clear();
+        this.reconnectAttempts = 0;
+        this.connState = CollabLiveSession.StateConnecting;
+        this.stopRequested = false;
+        this.bgRunning = true;
+        this.workerExited = false;
+        this.wakeupCallback = wakeup;
+        this.ioLock.ReleaseMutex();
+
+        Thread.Start(this.WorkerThreadEntry);
+        return true;
+    }
+
+    // 非阻塞入队协同操作（离线/重连期间自动缓存在本地队列，重连后按严格 clientSeq 幂等重放）。
+    public long EnqueueOp(string opType, string payloadJson) {
+        string cleanType = opType == null ? "" : opType.Trim();
+        if (cleanType == "") { return 0L; }
+        string cleanPayload = (payloadJson == null || payloadJson == "") ? "{}" : payloadJson;
+
+        this.ioLock.WaitOne();
+        if (!this.bgRunning && !this.IsLive()) {
+            this.ioLock.ReleaseMutex();
+            return 0L;
+        }
+        if (this.outboundOps.Count >= this.maxOutboundQueue) {
+            this.outboundOps.RemoveAt(0);
+        }
+        this.nextClientSeq = this.nextClientSeq + 1L;
+        long seq = this.nextClientSeq;
+        this.outboundOps.Add(new CollabQueuedOutboundOp(seq, cleanType, cleanPayload));
+        this.ioLock.ReleaseMutex();
+        return seq;
+    }
+
+    // 非阻塞更新本地协作者光标/选区状态（自动合并高频移动，不积压帧）。
+    public void UpdateLocalPresence(string cursorJson, string selectionJson) {
+        CollabPresence p = new CollabPresence();
+        p.cursorJson = (cursorJson == null || cursorJson == "") ? "{}" : cursorJson;
+        p.selectionJson = (selectionJson == null || selectionJson == "") ? "{}" : selectionJson;
+
+        this.ioLock.WaitOne();
+        if (this.bgRunning) {
+            this.pendingPresence = p;
+        }
+        this.ioLock.ReleaseMutex();
+    }
+
+    // UI 主线程零阻塞排空后台收到的全部远端帧（sync / op / presence / ack / error），并同步更新成员快照与版本号。
+    public List<CollabEnvelope> DrainInbound() {
+        this.ioLock.WaitOne();
+        List<CollabEnvelope> batch = this.inboundFrames;
+        if (batch.Count > 0) {
+            this.inboundFrames = new List<CollabEnvelope>();
+        }
+        int curState = this.connState;
+        this.ioLock.ReleaseMutex();
+
+        this.joined = (curState == CollabLiveSession.StateLive);
+        for (int i = 0; i < batch.Count; i = i + 1) {
+            CollabEnvelope env = batch[i];
+            if (env == null) { continue; }
+            if (env.revision > this.revision) {
+                this.revision = env.revision;
+            }
+            if (env.type == "sync" || env.type == "presence") {
+                if (env.members != null) {
+                    this.onlineMembers = env.members;
+                    this.memberCount = env.members.Count;
+                }
+            } else if (env.type == "error") {
+                string err = (env.errorMessage != null && env.errorMessage != "") ? env.errorMessage : env.errorCode;
+                if (err != null && err != "") { this.lastError = err; }
+            }
+        }
+        return batch;
+    }
+
+    public List<CollabPresence> GetMembersSnapshot() {
+        List<CollabPresence> copy = new List<CollabPresence>();
+        if (this.onlineMembers != null) {
+            for (int i = 0; i < this.onlineMembers.Count; i = i + 1) {
+                if (this.onlineMembers[i] != null) {
+                    copy.Add(this.onlineMembers[i]);
+                }
+            }
+        }
+        return copy;
+    }
+
+    public string FormatMembersLine() {
+        if (this.onlineMembers == null || this.onlineMembers.Count == 0) {
+            return this.IsLive() ? "在线成员：仅当前设备" : "在线成员：暂无";
+        }
+        string s = "在线成员 (" + Convert.ToString(this.onlineMembers.Count) + ")：";
+        for (int i = 0; i < this.onlineMembers.Count; i = i + 1) {
+            CollabPresence m = this.onlineMembers[i];
+            if (m == null) { continue; }
+            if (i > 0) { s = s + "、"; }
+            string name = (m.displayName != null && m.displayName != "") ? m.displayName : m.userId;
+            string roleTag = m.role == "viewer" ? "[只读]" : "";
+            s = s + name + roleTag;
+        }
+        return s;
+    }
+
+    public string BadgeText(string idleText) {
+        this.ioLock.WaitOne();
+        bool bg = this.bgRunning;
+        int st = this.connState;
+        int pending = this.outboundOps.Count;
+        this.ioLock.ReleaseMutex();
+
+        if (!bg && !this.joined) {
+            return (idleText != null && idleText != "") ? idleText : "实时协同";
+        }
+        if (st == CollabLiveSession.StateConnecting) {
+            return "协同 · 连接中...";
+        }
+        if (st == CollabLiveSession.StateReconnecting) {
+            return pending > 0
+                ? ("协同 · 重连中(暂存" + Convert.ToString(pending) + ")")
+                : "协同 · 重连中...";
+        }
+        if (st == CollabLiveSession.StateLive || this.joined) {
+            int cnt = this.memberCount > 0 ? this.memberCount : 1;
+            return "协同 · " + this.roomId + " (" + Convert.ToString(cnt) + "人)";
+        }
+        return (idleText != null && idleText != "") ? idleText : "实时协同";
+    }
+
+    public string StatusSummary() {
+        this.ioLock.WaitOne();
+        bool bg = this.bgRunning;
+        int st = this.connState;
+        int pending = this.outboundOps.Count;
+        int attempts = this.reconnectAttempts;
+        string err = this.lastError;
+        this.ioLock.ReleaseMutex();
+
+        if (bg) {
+            if (st == CollabLiveSession.StateConnecting) {
+                return "正在连接协同房间「" + this.roomId + "」(" + this.serverUrl + ")...";
+            }
+            if (st == CollabLiveSession.StateLive) {
+                int cnt = this.memberCount > 0 ? this.memberCount : 1;
+                string tail = pending > 0 ? (" · 待同步 " + Convert.ToString(pending) + " 条") : "";
+                return "已实时连接 · 房间 " + this.roomId + " · 在线 " + Convert.ToString(cnt)
+                    + " 人 · 版本 r" + Convert.ToString(this.revision) + tail;
+            }
+            if (st == CollabLiveSession.StateReconnecting) {
+                return "网络波动，正在自动重连房间「" + this.roomId + "」(第 " + Convert.ToString(attempts) + " 次"
+                    + (pending > 0 ? ("，已本地暂存 " + Convert.ToString(pending) + " 条变更") : "") + ")...";
+            }
+            if (st == CollabLiveSession.StateAuthError) {
+                return "协同连接已停止：" + (err != "" ? err : "鉴权未通过");
+            }
+        }
+        if (this.joined && this.client != null && this.client.IsConnected()) {
+            return "已连接 · 房间 " + this.roomId + " · 在线 " + Convert.ToString(this.memberCount)
+                + " 人 · 版本 r" + Convert.ToString(this.revision);
+        }
+        if (err != null && err != "") {
+            return "未连接 · " + err;
+        }
+        return "未连接（本地编辑与保存功能 100% 离线可用）";
+    }
+
+    public void StopBackground() {
+        CollabClient active = null;
+        this.ioLock.WaitOne();
+        bool wasRunning = this.bgRunning || !this.workerExited;
+        this.stopRequested = true;
+        this.bgRunning = false;
+        this.connState = CollabLiveSession.StateDisconnected;
+        this.wakeupCallback = null;
+        active = this.bgActiveClient;
+        this.bgActiveClient = null;
+        this.ioLock.ReleaseMutex();
+
+        this.joined = false;
+        if (active != null) {
+            active.CloseNow();
+        }
+        if (wasRunning) {
+            int waited = 0;
+            while (waited < 350) {
+                this.ioLock.WaitOne();
+                bool exited = this.workerExited;
+                this.ioLock.ReleaseMutex();
+                if (exited) { break; }
+                Thread.Sleep(10);
+                waited = waited + 10;
+            }
+        }
+    }
+
+    bool ShouldStopBg() {
+        this.ioLock.WaitOne();
+        bool s = this.stopRequested;
+        this.ioLock.ReleaseMutex();
+        return s;
+    }
+
+    void FireWakeup() {
+        this.ioLock.WaitOne();
+        Action cb = this.wakeupCallback;
+        this.ioLock.ReleaseMutex();
+        if (cb != null) {
+            try { cb(); } catch (Exception) { }
+        }
+    }
+
+    void QueueInboundLocked(CollabEnvelope env) {
+        if (env == null) { return; }
+        if (this.inboundFrames.Count >= 2048) {
+            this.inboundFrames.RemoveAt(0);
+        }
+        this.inboundFrames.Add(env);
+    }
+
+    static int ComputeBackoffMs(int baseDelayMs, int maxDelayMs, long seed) {
+        int b = baseDelayMs > 300 ? baseDelayMs : 300;
+        if (b > maxDelayMs) { b = maxDelayMs; }
+        long h;
+        unchecked {
+            h = (seed ^ 0x5DEECE66DL) * 6364136223846793005L + 1442695040888963407L;
+            h = h & 0x7FFFFFFFFFFFFFFFL;
+        }
+        int jitterPct = (int)(h % 41L) - 20;
+        int res = b + (b * jitterPct) / 100;
+        return res < 250 ? 250 : res;
+    }
+
+    void WorkerThreadEntry() {
+        int _r = await this.RunBackgroundWorkerAsync();
+    }
+
+    async void BackgroundSendLoopAsync(CollabClient cli, long pingBaselineMs) {
+        long lastPingMs = pingBaselineMs;
+        long pingSeq = 0L;
+        while (!this.ShouldStopBg() && cli != null && cli.IsConnected()) {
+            CollabQueuedOutboundOp nextOp = null;
+            CollabPresence nextPres = null;
+            bool activeMatch = false;
+
+            this.ioLock.WaitOne();
+            activeMatch = (this.bgActiveClient == cli && this.connState == CollabLiveSession.StateLive);
+            if (activeMatch) {
+                if (this.outboundOps.Count > 0) {
+                    nextOp = this.outboundOps[0];
+                }
+                if (this.pendingPresence != null) {
+                    nextPres = this.pendingPresence;
+                    this.pendingPresence = null;
+                }
+            }
+            this.ioLock.ReleaseMutex();
+
+            if (!activeMatch) { break; }
+
+            if (nextOp != null) {
+                bool sent = await cli.SendOpWithSeqAsync(nextOp.seq, nextOp.opType, nextOp.payloadJson);
+                if (!sent) {
+                    cli.CloseNow();
+                    break;
+                }
+                this.ioLock.WaitOne();
+                if (this.outboundOps.Count > 0 && this.outboundOps[0].seq == nextOp.seq) {
+                    this.outboundOps.RemoveAt(0);
+                }
+                this.ioLock.ReleaseMutex();
+                continue;
+            }
+
+            if (nextPres != null) {
+                await cli.SendPresenceAsync(nextPres);
+                continue;
+            }
+
+            long nowMs = Environment.TickCount64;
+            if (this.heartbeatIntervalMs > 0 && (nowMs - lastPingMs) >= (long)this.heartbeatIntervalMs) {
+                lastPingMs = nowMs;
+                pingSeq = pingSeq + 1L;
+                bool pingOk = await cli.SendPingAsync(pingSeq);
+                if (!pingOk) {
+                    cli.CloseNow();
+                    break;
+                }
+            }
+
+            await Task.Delay(12);
+        }
+    }
+
+    async int RunBackgroundWorkerAsync() {
+        bool useTls = false;
+        string host = "127.0.0.1";
+        int port = 9641;
+        string path = "/ws";
+        CollabLiveSession.ParseWsUrlWithTls(this.serverUrl, out useTls, out host, out port, out path);
+
+        int delayMs = 800;
+        long knownRev = this.revision;
+
+        try {
+            while (!this.ShouldStopBg()) {
+                CollabClient cli = new CollabClient(this.productId, this.roomId);
+                bool tcpOk = false;
+                try {
+                    tcpOk = await cli.ConnectWithTlsAsync(host, port, path, useTls);
+                } catch (Exception ex) {
+                    this.ioLock.WaitOne();
+                    this.lastError = "连接失败: " + ex.Message;
+                    this.ioLock.ReleaseMutex();
+                    tcpOk = false;
+                }
+
+                if (this.ShouldStopBg()) {
+                    cli.Dispose();
+                    break;
+                }
+
+                if (!tcpOk || !cli.IsConnected()) {
+                    cli.Dispose();
+                    this.ioLock.WaitOne();
+                    this.reconnectAttempts = this.reconnectAttempts + 1;
+                    this.connState = CollabLiveSession.StateReconnecting;
+                    if (this.lastError == "") {
+                        this.lastError = "无法连接协同服务器 (" + host + ":" + Convert.ToString(port) + ")";
+                    }
+                    this.ioLock.ReleaseMutex();
+                    this.FireWakeup();
+
+                    int sleepMs = CollabLiveSession.ComputeBackoffMs(delayMs, this.maxReconnectDelayMs, Environment.TickCount64);
+                    int slept = 0;
+                    while (slept < sleepMs && !this.ShouldStopBg()) {
+                        await Task.Delay(50);
+                        slept = slept + 50;
+                    }
+                    delayMs = delayMs * 2;
+                    if (delayMs > this.maxReconnectDelayMs) { delayMs = this.maxReconnectDelayMs; }
+                    continue;
+                }
+
+                this.ioLock.WaitOne();
+                string jwt = this.bgJwt;
+                if (this.revision > knownRev) { knownRev = this.revision; }
+                this.bgActiveClient = cli;
+                this.ioLock.ReleaseMutex();
+
+                await cli.JoinAsync(jwt, knownRev);
+                CollabEnvelope first = await cli.RecvFrameAsync(3500);
+                if (this.ShouldStopBg()) {
+                    cli.Dispose();
+                    break;
+                }
+
+                if (first == null) {
+                    cli.Dispose();
+                    this.ioLock.WaitOne();
+                    this.bgActiveClient = null;
+                    this.reconnectAttempts = this.reconnectAttempts + 1;
+                    this.connState = CollabLiveSession.StateReconnecting;
+                    this.lastError = "协同入房握手超时";
+                    this.ioLock.ReleaseMutex();
+                    this.FireWakeup();
+                } else if (first.type == "error") {
+                    string code = first.errorCode == null ? "" : first.errorCode;
+                    string msg = (first.errorMessage != null && first.errorMessage != "")
+                        ? first.errorMessage
+                        : ("协同服务拒绝: " + code);
+                    cli.Dispose();
+                    bool fatalAuth = (code == "unauthorized" || code == "forbidden" || code == "missing_room");
+                    this.ioLock.WaitOne();
+                    this.bgActiveClient = null;
+                    this.lastError = msg;
+                    this.QueueInboundLocked(first);
+                    if (fatalAuth) {
+                        this.connState = CollabLiveSession.StateAuthError;
+                        this.stopRequested = true;
+                        this.bgRunning = false;
+                    } else {
+                        this.reconnectAttempts = this.reconnectAttempts + 1;
+                        this.connState = CollabLiveSession.StateReconnecting;
+                    }
+                    this.ioLock.ReleaseMutex();
+                    this.FireWakeup();
+                    if (fatalAuth) { break; }
+                } else {
+                    if (first.revision > knownRev) { knownRev = first.revision; }
+                    delayMs = 800;
+                    long lastRecvOrPongMs = Environment.TickCount64;
+
+                    this.ioLock.WaitOne();
+                    this.connState = CollabLiveSession.StateLive;
+                    this.reconnectAttempts = 0;
+                    this.lastError = "";
+                    if (first.revision > this.revision) { this.revision = first.revision; }
+                    this.QueueInboundLocked(first);
+                    this.ioLock.ReleaseMutex();
+                    this.FireWakeup();
+
+                    long sendTask = Task.Spawn(this.BackgroundSendLoopAsync(cli, lastRecvOrPongMs));
+                    try {
+                        while (!this.ShouldStopBg() && cli.IsConnected()) {
+                            CollabEnvelope env = await cli.RecvFrameAsync(150);
+                            long nowMs = Environment.TickCount64;
+                            if (env != null) {
+                                lastRecvOrPongMs = nowMs;
+                                if (env.revision > knownRev) { knownRev = env.revision; }
+                                if (env.type == "pong") {
+                                    this.ioLock.WaitOne();
+                                    this.pongCount = this.pongCount + 1;
+                                    if (env.revision > this.revision) { this.revision = env.revision; }
+                                    this.ioLock.ReleaseMutex();
+                                    continue;
+                                }
+                                bool fatalErr = (env.type == "error" && (env.errorCode == "forbidden" || env.errorCode == "unauthorized"));
+                                this.ioLock.WaitOne();
+                                if (env.revision > this.revision) { this.revision = env.revision; }
+                                this.QueueInboundLocked(env);
+                                if (fatalErr) {
+                                    this.lastError = env.errorMessage != "" ? env.errorMessage : env.errorCode;
+                                }
+                                this.ioLock.ReleaseMutex();
+                                this.FireWakeup();
+                            } else if (this.heartbeatIntervalMs > 0 && this.heartbeatTimeoutMs > 0
+                                && (nowMs - lastRecvOrPongMs) > (long)(this.heartbeatIntervalMs + this.heartbeatTimeoutMs)) {
+                                // 超过心跳间隔 + 容忍窗口无任何响应帧，判定半开死连接并触发重连
+                                cli.CloseNow();
+                                break;
+                            }
+                        }
+                    } finally {
+                        cli.CloseNow();
+                        await Task.HandleToTask(sendTask);
+                        cli.Dispose();
+                    }
+
+                    if (!this.ShouldStopBg()) {
+                        this.ioLock.WaitOne();
+                        if (this.bgActiveClient == cli) { this.bgActiveClient = null; }
+                        this.reconnectAttempts = this.reconnectAttempts + 1;
+                        this.connState = CollabLiveSession.StateReconnecting;
+                        this.ioLock.ReleaseMutex();
+                        this.FireWakeup();
+                    }
+                }
+
+                if (!this.ShouldStopBg()) {
+                    int waitMs = CollabLiveSession.ComputeBackoffMs(delayMs, this.maxReconnectDelayMs, Environment.TickCount64);
+                    int waited = 0;
+                    while (waited < waitMs && !this.ShouldStopBg()) {
+                        await Task.Delay(50);
+                        waited = waited + 50;
+                    }
+                    delayMs = delayMs * 2;
+                    if (delayMs > this.maxReconnectDelayMs) { delayMs = this.maxReconnectDelayMs; }
+                }
+            }
+        } finally {
+            this.ioLock.WaitOne();
+            this.bgActiveClient = null;
+            this.bgRunning = false;
+            this.workerExited = true;
+            if (this.connState != CollabLiveSession.StateAuthError) {
+                this.connState = CollabLiveSession.StateDisconnected;
+            }
+            this.ioLock.ReleaseMutex();
+            this.FireWakeup();
+        }
+        return 0;
+    }
+
+    // ==================== 直连协程模式（兼容 CLI 与单元/E2E 测试） ====================
+
     public async bool ConnectAndJoinAsync(string wsUrl, string bearerJwt, long sinceRevision) {
         this.lastError = "";
         this.joined = false;
         this.pendingCatchupOps.Clear();
+        this.onlineMembers.Clear();
         this.serverUrl = wsUrl == null ? "" : wsUrl.Trim();
 
         if (bearerJwt == null || bearerJwt.Trim() == "") {
@@ -76,10 +684,11 @@ public class CollabLiveSession : IDisposable {
             return false;
         }
 
+        bool useTls = false;
         string host = "127.0.0.1";
         int port = 9641;
         string path = "/ws";
-        CollabLiveSession.ParseWsUrl(this.serverUrl, out host, out port, out path);
+        CollabLiveSession.ParseWsUrlWithTls(this.serverUrl, out useTls, out host, out port, out path);
 
         if (this.client != null) {
             this.client.Dispose();
@@ -89,7 +698,7 @@ public class CollabLiveSession : IDisposable {
         this.client = new CollabClient(this.productId, this.roomId);
         bool ok = false;
         try {
-            ok = await this.client.ConnectAsync(host, port, path);
+            ok = await this.client.ConnectWithTlsAsync(host, port, path, useTls);
         } catch (Exception ex) {
             this.lastError = "无法连接协同服务 (" + host + ":" + Convert.ToString(port) + "): " + ex.Message;
             this.client.Dispose();
@@ -121,7 +730,12 @@ public class CollabLiveSession : IDisposable {
         if (first.type == "sync") {
             this.joined = true;
             this.revision = first.revision;
-            this.memberCount = first.members != null ? first.members.Count : 1;
+            if (first.members != null) {
+                this.onlineMembers = first.members;
+                this.memberCount = first.members.Count;
+            } else {
+                this.memberCount = 1;
+            }
             if (first.ops != null) {
                 for (int i = 0; i < first.ops.Count; i = i + 1) {
                     if (first.ops[i] != null) {
@@ -139,11 +753,17 @@ public class CollabLiveSession : IDisposable {
     }
 
     public async long SendOpAsync(string opType, string payloadJson) {
+        if (this.bgRunning) {
+            return this.EnqueueOp(opType, payloadJson);
+        }
         if (!this.IsLive()) { return 0L; }
         return await this.client.SendOpAsync(opType, payloadJson);
     }
 
     public async List<CollabEnvelope> PollAsync(int timeoutMs, int maxFrames) {
+        if (this.bgRunning) {
+            return this.DrainInbound();
+        }
         List<CollabEnvelope> frames = new List<CollabEnvelope>();
         if (!this.IsLive()) { return frames; }
         int limit = maxFrames > 0 ? maxFrames : 8;
@@ -153,6 +773,7 @@ public class CollabLiveSession : IDisposable {
             if (env == null) { break; }
             if (env.revision > this.revision) { this.revision = env.revision; }
             if (env.members != null && env.members.Count > 0) {
+                this.onlineMembers = env.members;
                 this.memberCount = env.members.Count;
             }
             if (env.type == "error") {
@@ -164,6 +785,7 @@ public class CollabLiveSession : IDisposable {
     }
 
     public async void DisconnectAsync() {
+        this.StopBackground();
         this.joined = false;
         if (this.client != null) {
             try {
@@ -179,6 +801,7 @@ public class CollabLiveSession : IDisposable {
     }
 
     public void Dispose() {
+        this.StopBackground();
         this.joined = false;
         if (this.client != null) {
             this.client.Dispose();

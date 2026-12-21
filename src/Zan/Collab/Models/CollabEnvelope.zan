@@ -4,7 +4,7 @@ using Zan.Json;
 
 namespace Zan.Collab;
 
-// 协同 WebSocket 线级 JSON 协议帧：支持 join / leave / op / ack / sync / snapshot / presence / error。
+// 协同 WebSocket 线级 JSON 协议帧：支持 join / leave / op / ack / sync / snapshot / presence / ping / pong / error。
 public class CollabEnvelope {
     public string type;
     public string productId;
@@ -60,6 +60,25 @@ public class CollabEnvelope {
         e.clientSeq = clientSeq;
         e.revision = revision;
         e.duplicate = duplicate;
+        return e;
+    }
+
+    public static CollabEnvelope PingFrame(string productId, string roomId, long clientSeq) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "ping";
+        e.productId = productId == null ? "" : productId;
+        e.roomId = roomId == null ? "" : roomId;
+        e.clientSeq = clientSeq;
+        return e;
+    }
+
+    public static CollabEnvelope PongFrame(string productId, string roomId, long clientSeq, long revision) {
+        CollabEnvelope e = new CollabEnvelope();
+        e.type = "pong";
+        e.productId = productId == null ? "" : productId;
+        e.roomId = roomId == null ? "" : roomId;
+        e.clientSeq = clientSeq;
+        e.revision = revision;
         return e;
     }
 

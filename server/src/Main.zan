@@ -1,0 +1,98 @@
+using System;
+using System.IO;
+using Zan.Collab;
+using Zan.Security.Cryptography;
+
+namespace Zan.Collab.Server;
+
+// ZanCollabServer：供 ZanOffice / ZanMind / ZanCAD / ZanPS 共用的可私有化部署全双工 WebSocket 实时协同服务端。
+// 支持：
+//   - HS256 共享密钥验签（ZAN_COLLAB_JWT_SECRET）或 RS256 公钥验签（ZAN_COLLAB_RSA_PUB_FILE）；
+//   - 付费写权限控制（ZAN_COLLAB_REQUIRE_PAID=1 时社区版自动降级为只读 viewer）；
+//   - 15s ping/pong 心跳保活、在线协作者 8 色标识、按 clientSeq 幂等去重、断线按 sinceRevision 增量追赶、WAL + Snapshot 原子落盘。
+public class Program {
+    static int Main() {
+        string host = "127.0.0.1";
+        int port = 9641;
+        string dataDir = "data/rooms";
+
+        string envHost = Environment.GetEnvironmentVariable("ZAN_COLLAB_HOST");
+        if (envHost != null && envHost.Trim() != "") { host = envHost.Trim(); }
+        string envPort = Environment.GetEnvironmentVariable("ZAN_COLLAB_PORT");
+        if (envPort != null && envPort.Trim() != "") {
+            int parsedPort = 0;
+            if (int.TryParse(envPort.Trim(), out parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+                port = parsedPort;
+            }
+        }
+        string envData = Environment.GetEnvironmentVariable("ZAN_COLLAB_DATA_DIR");
+        if (envData != null && envData.Trim() != "") { dataDir = envData.Trim(); }
+
+        int argc = Environment.ArgCount();
+        for (int i = 0; i < argc; i = i + 1) {
+            string arg = Environment.ArgAt(i);
+            if (arg == "--host" && i + 1 < argc) {
+                i = i + 1;
+                host = Environment.ArgAt(i);
+            } else if (arg == "--port" && i + 1 < argc) {
+                i = i + 1;
+                int p = 0;
+                if (int.TryParse(Environment.ArgAt(i), out p) && p > 0 && p <= 65535) { port = p; }
+            } else if (arg == "--data" && i + 1 < argc) {
+                i = i + 1;
+                dataDir = Environment.ArgAt(i);
+            }
+        }
+
+        string rsaPubPath = Environment.GetEnvironmentVariable("ZAN_COLLAB_RSA_PUB_FILE");
+        string jwtSecret = Environment.GetEnvironmentVariable("ZAN_COLLAB_JWT_SECRET");
+        string staticTok = Environment.GetEnvironmentVariable("ZAN_COLLAB_TOKEN");
+        string reqPaid = Environment.GetEnvironmentVariable("ZAN_COLLAB_REQUIRE_PAID");
+        if (rsaPubPath == null) { rsaPubPath = ""; }
+        if (jwtSecret == null) { jwtSecret = ""; }
+        if (staticTok == null) { staticTok = ""; }
+
+        CollabAuthGate gate = new CollabAuthGate();
+        if (reqPaid != null && (reqPaid.Trim() == "1" || reqPaid.Trim().ToLower() == "true")) {
+            gate.SetRequirePaidForWrite(true);
+        }
+
+        bool authConfigured = false;
+        if (rsaPubPath.Trim() != "" && File.Exists(rsaPubPath.Trim())) {
+            try {
+                string pem = File.ReadAllText(rsaPubPath.Trim());
+                RsaKey pubKey = RsaKey.FromPublicPem(pem);
+                if (pubKey != null) {
+                    gate.SetRsaPublicKey(pubKey);
+                    authConfigured = true;
+                }
+            } catch (Exception ex) {
+                Console.ErrorWriteLine("[ZanCollabServer] failed to load RSA public key: " + ex.Message);
+            }
+        }
+        if (!authConfigured && jwtSecret.Trim() != "") {
+            gate.SetJwtSecret(jwtSecret.Trim());
+            authConfigured = true;
+        }
+        if (!authConfigured && staticTok.Trim() != "") {
+            gate.SetStaticToken(staticTok.Trim());
+            authConfigured = true;
+        }
+
+        if (!authConfigured) {
+            Console.ErrorWriteLine("[ZanCollabServer] error: 请通过 ZAN_COLLAB_JWT_SECRET、ZAN_COLLAB_RSA_PUB_FILE 或 ZAN_COLLAB_TOKEN 配置鉴权密钥");
+            return 1;
+        }
+
+        Directory.CreateDirectoryRecursive(dataDir);
+        CollabWalStore store = new CollabWalStore(dataDir);
+        CollabServer srv = new CollabServer(host, port, gate, store);
+        Console.WriteLine("[ZanCollabServer] listening " + "ws" + "://" + host + ":" + Convert.ToString(port) + "/ws dataDir=" + dataDir);
+        try {
+            await srv.StartAsync();
+            return 0;
+        } finally {
+            srv.Dispose();
+        }
+    }
+}

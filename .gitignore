@@ -14,6 +14,12 @@ publish/
 *.log
 *.wal
 
+# Server runtime data & logs
+server/build/
+server/data/
+server/logs/
+zan_crash.log
+
 # OS & Editor
 .DS_Store
 Thumbs.db

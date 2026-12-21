@@ -1,13 +1,22 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Zan.Account;
+using Zan.Account.Update;
+using Zan.AppUpdate;
 using Zan.Collab;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
 using Zan.Security.Cryptography;
 
-// 真实端到端联调测试：
-//   原生 ZanAccountServer (127.0.0.1:8789) 登录 + RS256 权益验签 + 产品级 collabJwt 签发
-//   -> 原生 Zan.Collab WebSocket 协同服务 (127.0.0.1:9641/ws) 双端实时房间同步（zan_mind / zan_cad / zan_ps）。
+// 商业化套件真实端到端联调测试：
+//   1. SuiteUpdateService 对真实打包的 RSA-SHA256 签名更新包 (manifest.json + release.zip) 执行：
+//      签名校验、篡改拦截、原子升级安装、SHA-256 复检、一键回滚还原、以及 macOS .app 签名保护暂存解包；
+//   2. ZanAccountServer 登录、RS256 权益验签、在线激活码兑换 (/api/auth/entitlements/redeem)、
+//      设备席位登记与查询 (/api/auth/devices)、以及社区版付费功能拦截；
+//   3. ZanCollabServer CollabLiveSession.StartBackground 后台全双工工作线程模式：
+//      跨 zan_mind / zan_cad / zan_ps 验证零阻塞 EnqueueOp、wakeup 唤醒、DrainInbound、在线成员与选区广播、以及实时 ping/pong 心跳。
 class ZanCollabLiveE2ETests {
     static int failures = 0;
 
@@ -20,11 +29,102 @@ class ZanCollabLiveE2ETests {
         }
     }
 
-    static async void TestProductLiveSync(string authUrl, string wsUrl, string productId, string opType, string payloadJson, string tmpDir, RsaKey pubKey) {
-        AccountClient cli = new AccountClient(authUrl, productId, "dev-e2e-1");
+    static async int TestSignedAutoUpdateAndRollback(string pubPem, string tmpRoot) {
+        string realPkgDir = "/Users/qq/Desktop/ZanMind/build/release/local-dev/update_pkg";
+        string realManifest = realPkgDir + "/manifest.json";
+        string realZip = realPkgDir + "/release.zip";
+        AssertTrue(File.Exists(realManifest) && File.Exists(realZip), "update_pkg: packaged manifest.json + release.zip exist");
+        if (!File.Exists(realManifest) || !File.Exists(realZip)) { return 0; }
+
+        string portAppDir = tmpRoot + "/portable_mind";
+        string portDataDir = tmpRoot + "/portable_data";
+        Directory.CreateDirectoryRecursive(portAppDir);
+        Directory.CreateDirectoryRecursive(portDataDir);
+        File.WriteAllText(portAppDir + "/update_pubkey.pem", pubPem);
+        File.WriteAllText(portAppDir + "/ZanMind", "OLD-BINARY-V1.0.0");
+        File.WriteAllText(portAppDir + "/EULA.md", "OLD-EULA-V1.0.0");
+
+        SuiteUpdateCheckResult chk = await SuiteUpdateService.CheckForUpdatesAsync(
+            realPkgDir, "1.0.0", "stable", portAppDir, true);
+        AssertTrue(chk != null && chk.ok && chk.hasUpdate && chk.signatureVerified && chk.remoteVersion == "1.0.9",
+            "auto-update: RSA-SHA256 signed manifest verified (1.0.0 -> " + (chk != null ? chk.remoteVersion : "") + ")");
+        if (chk == null || !chk.ok || chk.manifest == null) { return 0; }
+
+        string badDir = tmpRoot + "/tampered_pkg";
+        Directory.CreateDirectoryRecursive(badDir);
+        string rawMan = File.ReadAllText(realManifest);
+        string tamperedMan = rawMan.Replace("\"version\":\"1.0.9\"", "\"version\":\"9.9.9\"");
+        File.WriteAllText(badDir + "/manifest.json", tamperedMan);
+        SuiteUpdateCheckResult badChk = await SuiteUpdateService.CheckForUpdatesAsync(
+            badDir, "1.0.0", "stable", portAppDir, true);
+        AssertTrue(badChk != null && !badChk.ok && !badChk.signatureVerified,
+            "auto-update: tampered manifest signature rejected");
+
+        SuiteUpdateApplyResult appRes = await SuiteUpdateService.DownloadAndApplyAsync(
+            chk.manifest, chk.manifestSource, "1.0.0", portAppDir, portDataDir);
+        AssertTrue(appRes != null && appRes.ok && !appRes.stagedOnly && SuiteUpdateService.HasRollbackSnapshot(portDataDir),
+            "auto-update: atomic apply to portable target succeeded (" + (appRes != null ? appRes.message : "") + ")");
+        long upgradedSize = File.Exists(portAppDir + "/ZanMind") ? File.GetSize64(portAppDir + "/ZanMind") : 0L;
+        AssertTrue(upgradedSize > 1000000L, "auto-update: upgraded binary installed and verified (>1MB)");
+
+        string rbMsg = "";
+        bool rolledBack = SuiteUpdateService.RollbackLastUpdate(portAppDir, portDataDir, out rbMsg);
+        AssertTrue(rolledBack && File.ReadAllText(portAppDir + "/ZanMind") == "OLD-BINARY-V1.0.0"
+            && File.ReadAllText(portAppDir + "/EULA.md") == "OLD-EULA-V1.0.0",
+            "auto-update: one-click rollback restored v1.0.0 files bit-for-bit");
+
+        string bundleMacOsDir = tmpRoot + "/ZanMind.app/Contents/MacOS";
+        string bundleDataDir = tmpRoot + "/bundle_data";
+        Directory.CreateDirectoryRecursive(bundleMacOsDir);
+        Directory.CreateDirectoryRecursive(bundleDataDir);
+        File.WriteAllText(bundleMacOsDir + "/update_pubkey.pem", pubPem);
+        File.WriteAllText(bundleMacOsDir + "/ZanMind", "SIGNED-APP-BUNDLE-BIN");
+
+        SuiteUpdateApplyResult bundleRes = await SuiteUpdateService.DownloadAndApplyAsync(
+            chk.manifest, chk.manifestSource, "1.0.0", bundleMacOsDir, bundleDataDir);
+        AssertTrue(bundleRes != null && bundleRes.ok && bundleRes.stagedOnly
+            && File.ReadAllText(bundleMacOsDir + "/ZanMind") == "SIGNED-APP-BUNDLE-BIN"
+            && File.Exists(bundleRes.stagedPath + "/ZanMind"),
+            "auto-update: macOS .app bundle staged safely without breaking running bundle signature");
+        return 1;
+    }
+
+    static async int TestAccountRedeemAndDeviceSeats(string authUrl, int authPort, string tmpDir, RsaKey pubKey) {
+        string devId = "dev-e2e-seat-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        AccountClient cli = new AccountClient(authUrl, "zan_mind", devId);
         AccountLoginResult login = await cli.LoginAsync("demo", "123456", "");
-        AssertTrue(login != null && login.ok && login.session != null, productId + ": login against native ZanAccountServer");
-        if (login == null || !login.ok || login.session == null) { return; }
+        AssertTrue(login != null && login.ok && login.session != null, "account: demo user login");
+        if (login == null || !login.ok || login.session == null) { return 0; }
+
+        AccountRedeemResult red = await cli.RedeemActivationCodeAsync(login.session, "ZAN-PRO-2026-SUITE", "zan_suite");
+        AssertTrue(red != null && red.ok && red.edition == "pro" && login.session.entitlementToken != "",
+            "account: RedeemActivationCodeAsync upgraded/extended pro entitlement (" + (red != null ? red.message : "") + ")");
+
+        AccountEntitlementVerifyResult vr = await cli.VerifyEntitlementAsync(login.session, "zan_mind", "collab");
+        AssertTrue(vr != null && vr.ok && vr.allowed && vr.edition == "pro",
+            "account: VerifyEntitlementAsync allowed collab and recorded device seat");
+
+        HttpClient rawHttp = new HttpClient("127.0.0.1", authPort);
+        try {
+            rawHttp.SetTimeout(5000);
+            rawHttp.SetBearerToken(login.session.accessToken);
+            rawHttp.SetHeader("Cookie", "zan_sid=" + login.session.accessToken);
+            HttpResponse devResp = await rawHttp.SendAsync("GET", "/api/auth/devices", "");
+            string devBody = (devResp != null && devResp.body != null) ? devResp.body : "";
+            AssertTrue(devResp != null && devResp.statusCode == 200 && devBody.IndexOf(devId) >= 0,
+                "account: GET /api/auth/devices returned registered device seat " + devId);
+        } finally {
+            rawHttp.Close();
+        }
+        return 1;
+    }
+
+    static async int TestProductBackgroundLiveSync(string authUrl, string wsUrl, string productId,
+        string opType, string payloadJson, string tmpDir, RsaKey pubKey) {
+        AccountClient cli = new AccountClient(authUrl, productId, "dev-bg-" + productId);
+        AccountLoginResult login = await cli.LoginAsync("demo", "123456", "");
+        AssertTrue(login != null && login.ok && login.session != null, productId + ": login against ZanAccountServer");
+        if (login == null || !login.ok || login.session == null) { return 0; }
 
         AccountEntitlementClaims claims = AccountEntitlementToken.VerifyRs256(
             login.session.entitlementToken, pubKey, login.session.userId, "", DateTime.GetCurrentUnixMilliseconds() / 1000L);
@@ -37,41 +137,82 @@ class ZanCollabLiveE2ETests {
         string jwt = login.session.ResolveCollabBearer();
         AssertTrue(jwt != "", productId + ": received product-scoped collabJwt");
 
-        string roomId = "e2e_" + productId + "_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        string roomId = "bg_" + productId + "_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
         CollabLiveSession clientA = new CollabLiveSession(productId, roomId);
         CollabLiveSession clientB = new CollabLiveSession(productId, roomId);
+        clientA.heartbeatIntervalMs = 80;
+        int wakeupsA = 0;
+        int wakeupsB = 0;
+
         try {
-            bool okA = await clientA.ConnectAndJoinAsync(wsUrl, jwt, 0L);
-            AssertTrue(okA && clientA.IsLive(), productId + ": Client A joined live WebSocket room (" + clientA.lastError + ")");
-            bool okB = await clientB.ConnectAndJoinAsync(wsUrl, jwt, 0L);
-            AssertTrue(okB && clientB.IsLive(), productId + ": Client B joined live WebSocket room (" + clientB.lastError + ")");
+            bool startA = clientA.StartBackground(wsUrl, jwt, 0L, () => { wakeupsA = wakeupsA + 1; });
+            bool startB = clientB.StartBackground(wsUrl, jwt, 0L, () => { wakeupsB = wakeupsB + 1; });
+            AssertTrue(startA && startB, productId + ": StartBackground non-blocking worker threads launched");
 
-            if (okA && okB) {
-                long seq = await clientA.SendOpAsync(opType, payloadJson);
-                AssertTrue(seq > 0L, productId + ": Client A sent op over WebSocket");
+            int waited = 0;
+            while (waited < 3000 && (!clientA.IsLive() || !clientB.IsLive())) {
+                await Task.Delay(20);
+                clientA.DrainInbound();
+                clientB.DrainInbound();
+                waited = waited + 20;
+            }
+            clientA.DrainInbound();
+            clientB.DrainInbound();
+            AssertTrue(clientA.IsLive() && clientB.IsLive(),
+                productId + ": both background clients joined live WebSocket room (A=" + clientA.BadgeText("协同") + ")");
 
-                bool received = false;
-                for (int attempt = 0; attempt < 5 && !received; attempt = attempt + 1) {
-                    List<CollabEnvelope> frames = await clientB.PollAsync(120, 8);
-                    for (int i = 0; i < frames.Count; i = i + 1) {
-                        CollabEnvelope f = frames[i];
-                        if (f != null && f.type == "op" && f.op != null && f.op.opType == opType) {
-                            received = true;
-                            break;
-                        }
+            clientA.UpdateLocalPresence("{\"x\":120,\"y\":80}", "{\"id\":\"sel_1\"}");
+            long seq = clientA.EnqueueOp(opType, payloadJson);
+            AssertTrue(seq == 1L, productId + ": Client A EnqueueOp non-blocking returned seq=1");
+
+            bool gotOpOnB = false;
+            bool gotPresenceOnB = false;
+            int pollWait = 0;
+            while (pollWait < 3000 && (!gotOpOnB || !gotPresenceOnB || clientA.PongCount() < 1)) {
+                await Task.Delay(20);
+                clientA.DrainInbound();
+                List<CollabEnvelope> framesB = clientB.DrainInbound();
+                for (int i = 0; i < framesB.Count; i = i + 1) {
+                    CollabEnvelope f = framesB[i];
+                    if (f == null) { continue; }
+                    if (f.type == "op" && f.op != null && f.op.opType == opType) {
+                        gotOpOnB = true;
+                    } else if (f.type == "presence" && f.members != null && f.members.Count >= 1) {
+                        gotPresenceOnB = true;
                     }
                 }
-                AssertTrue(received, productId + ": Client B received real-time broadcasted op over WebSocket");
+                pollWait = pollWait + 20;
             }
+
+            AssertTrue(gotOpOnB && wakeupsB > 0, productId + ": Client B received real-time op via background wakeup + DrainInbound");
+            AssertTrue(gotPresenceOnB && clientB.FormatMembersLine().IndexOf("在线成员") >= 0,
+                productId + ": Client B received live collaborator presence & color roster");
+            AssertTrue(clientA.PongCount() >= 1, productId + ": background WebSocket ping/pong heartbeat verified (pongs=" + Convert.ToString(clientA.PongCount()) + ")");
         } finally {
-            await clientA.DisconnectAsync();
-            await clientB.DisconnectAsync();
+            clientA.StopBackground();
+            clientB.StopBackground();
+            clientA.Dispose();
+            clientB.Dispose();
         }
+        return 1;
     }
 
-    static async int Main() {
-        string authUrl = "http" + "://127.0.0.1:8789";
-        string wsUrl = "ws" + "://127.0.0.1:9641/ws";
+    static async int RunAllAsync() {
+        int authPort = 8789;
+        int wsPort = 9641;
+        string envAuthPort = Environment.GetEnvironmentVariable("ZAN_E2E_AUTH_PORT");
+        if (envAuthPort != null && envAuthPort.Trim() != "") {
+            int p1 = 0;
+            if (int.TryParse(envAuthPort.Trim(), out p1) && p1 > 0) { authPort = p1; }
+        }
+        string envWsPort = Environment.GetEnvironmentVariable("ZAN_E2E_WS_PORT");
+        if (envWsPort != null && envWsPort.Trim() != "") {
+            int p2 = 0;
+            if (int.TryParse(envWsPort.Trim(), out p2) && p2 > 0) { wsPort = p2; }
+        }
+
+        string authUrl = "http" + "://127.0.0.1:" + Convert.ToString(authPort);
+        string wsUrl = "ws" + "://127.0.0.1:" + Convert.ToString(wsPort) + "/ws";
         string pubPem = File.ReadAllText("/tmp/zan_dev_entitlement_pub.pem");
         RsaKey pubKey = RsaKey.FromPublicPem(pubPem);
         AssertTrue(pubKey != null, "loaded RS256 public key PEM");
@@ -79,24 +220,35 @@ class ZanCollabLiveE2ETests {
         string tmpDir = Path.Combine("/tmp", "zan_e2e_live_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
         Directory.CreateDirectoryRecursive(tmpDir);
 
-        await TestProductLiveSync(authUrl, wsUrl, "zan_mind", "mind.rename_topic", "{\"topicId\":\"root\",\"title\":\"实时协同导图\"}", tmpDir, pubKey);
-        await TestProductLiveSync(authUrl, wsUrl, "zan_cad", "cad.ensure_layer", "{\"name\":\"Wall\",\"color\":2}", tmpDir, pubKey);
-        await TestProductLiveSync(authUrl, wsUrl, "zan_ps", "ps.op.v1", "{\"kind\":\"ps.op.v1\",\"opKind\":\"layer.sync\",\"layerName\":\"主图层\",\"opacity\":100,\"detail\":\"ok\"}", tmpDir, pubKey);
+        try {
+            int _u = await TestSignedAutoUpdateAndRollback(pubPem, tmpDir);
+            int _a = await TestAccountRedeemAndDeviceSeats(authUrl, authPort, tmpDir, pubKey);
 
-        AccountClient freeCli = new AccountClient(authUrl, "zan_ps", "dev-e2e-free");
-        AccountLoginResult freeLogin = await freeCli.LoginAsync("free", "123456", "");
-        AssertTrue(freeLogin != null && freeLogin.ok && freeLogin.session != null, "free user login succeeds");
-        if (freeLogin != null && freeLogin.session != null) {
-            AccountEntitlementVerifyResult fvr = await AccountEntitlementGuard.CheckCommercialFeatureAsync(
-                freeLogin.session, "zan_ps", "collab", tmpDir, pubKey, true);
-            AssertTrue(fvr != null && !fvr.allowed && fvr.edition == "community", "free user blocked from zan_ps collab (community)");
+            int _m = await TestProductBackgroundLiveSync(authUrl, wsUrl, "zan_mind", "mind.rename_topic", "{\"topicId\":\"root\",\"title\":\"实时协同导图\"}", tmpDir, pubKey);
+            int _c = await TestProductBackgroundLiveSync(authUrl, wsUrl, "zan_cad", "cad.ensure_layer", "{\"name\":\"Wall\",\"color\":2}", tmpDir, pubKey);
+            int _p = await TestProductBackgroundLiveSync(authUrl, wsUrl, "zan_ps", "ps.op.v1", "{\"kind\":\"ps.op.v1\",\"opKind\":\"layer.sync\",\"layerName\":\"主图层\",\"opacity\":100,\"detail\":\"ok\"}", tmpDir, pubKey);
+
+            AccountClient freeCli = new AccountClient(authUrl, "zan_ps", "dev-e2e-free");
+            AccountLoginResult freeLogin = await freeCli.LoginAsync("free", "123456", "");
+            AssertTrue(freeLogin != null && freeLogin.ok && freeLogin.session != null, "free user login succeeds");
+            if (freeLogin != null && freeLogin.session != null) {
+                AccountEntitlementVerifyResult fvr = await AccountEntitlementGuard.CheckCommercialFeatureAsync(
+                    freeLogin.session, "zan_ps", "collab", tmpDir, pubKey, true);
+                AssertTrue(fvr != null && !fvr.allowed && fvr.edition == "community", "free user blocked from zan_ps collab (community)");
+            }
+        } finally {
+            try { if (Directory.Exists(tmpDir)) { Directory.DeleteRecursive(tmpDir); } } catch (Exception) { }
         }
 
         if (failures > 0) {
             Console.ErrorWriteLine("[LiveE2E] FAILED: " + Convert.ToString(failures) + " assertions");
             return 1;
         }
-        Console.WriteLine("[LiveE2E] PASS: all live account + WebSocket collab tests passed");
+        Console.WriteLine("[LiveE2E] PASS: all live auto-update + account redeem/seat + background WebSocket collab tests passed");
         return 0;
+    }
+
+    static int Main() {
+        return await RunAllAsync();
     }
 }

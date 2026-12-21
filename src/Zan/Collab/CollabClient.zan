@@ -1,11 +1,14 @@
 using System;
 using Zan.Net.WebSocket;
+using Zan.Net.WebSocket.Secure;
 
 namespace Zan.Collab;
 
-// 可复用的通用协同 WebSocket 客户端：供 ZanMind / ZanCAD / ZanPS / ZanOffice 连接任意 CollabServer 实例。
+// 可复用的通用协同 WebSocket / WSS 客户端：支持明文 ws:// 与加密 wss:// 双协议传输。
 public class CollabClient : IDisposable {
     public WebSocketClient ws;
+    public WssClient wss;
+    public bool useTls;
     public string productId;
     public string roomId;
     public long lastKnownRevision;
@@ -13,6 +16,8 @@ public class CollabClient : IDisposable {
 
     public CollabClient(string productId, string roomId) {
         this.ws = null;
+        this.wss = null;
+        this.useTls = false;
         this.productId = productId == null ? "" : productId.Trim().ToLower();
         this.roomId = roomId == null ? "" : roomId.Trim();
         this.lastKnownRevision = 0L;
@@ -20,13 +25,42 @@ public class CollabClient : IDisposable {
     }
 
     public bool IsConnected() {
+        if (this.useTls) {
+            return this.wss != null && this.wss.IsConnected();
+        }
         return this.ws != null && this.ws.IsConnected();
     }
 
     public async bool ConnectAsync(string host, int port, string path) {
+        return await this.ConnectWithTlsAsync(host, port, path, false);
+    }
+
+    public async bool ConnectWithTlsAsync(string host, int port, string path, bool tls) {
         string reqPath = (path == null || path.Trim() == "") ? "/ws" : path.Trim();
+        this.useTls = tls;
+        if (tls) {
+            this.wss = await WssClient.ConnectAsync(host, port, reqPath);
+            return this.IsConnected();
+        }
         this.ws = await WebSocketClient.ConnectAsync(host, port, reqPath);
         return this.IsConnected();
+    }
+
+    public async bool SendRawTextAsync(string text) {
+        if (text == null || !this.IsConnected()) { return false; }
+        try {
+            if (this.useTls && this.wss != null) {
+                await this.wss.SendText(text);
+                return this.wss.IsConnected();
+            }
+            if (this.ws != null) {
+                await this.ws.SendText(text);
+                return this.ws.IsConnected();
+            }
+        } catch (Exception) {
+            return false;
+        }
+        return false;
     }
 
     public async void JoinAsync(string bearerJwt, long sinceRevision) {
@@ -37,21 +71,26 @@ public class CollabClient : IDisposable {
         env.roomId = this.roomId;
         env.token = bearerJwt == null ? "" : bearerJwt.Trim();
         env.sinceRevision = sinceRevision;
-        await this.ws.SendText(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson());
     }
 
     public async long SendOpAsync(string opType, string payloadJson) {
         if (!this.IsConnected()) { return 0L; }
         this.nextSeq = this.nextSeq + 1L;
+        return await this.SendOpWithSeqAsync(this.nextSeq, opType, payloadJson) ? this.nextSeq : 0L;
+    }
+
+    public async bool SendOpWithSeqAsync(long seq, string opType, string payloadJson) {
+        if (!this.IsConnected()) { return false; }
+        if (seq > this.nextSeq) { this.nextSeq = seq; }
         CollabEnvelope env = new CollabEnvelope();
         env.type = "op";
         env.productId = this.productId;
         env.roomId = this.roomId;
-        env.clientSeq = this.nextSeq;
+        env.clientSeq = seq;
         env.opType = opType == null ? "" : opType.Trim();
         env.payloadJson = payloadJson == null ? "{}" : payloadJson;
-        await this.ws.SendText(env.ToJson());
-        return this.nextSeq;
+        return await this.SendRawTextAsync(env.ToJson());
     }
 
     public async void SendPresenceAsync(CollabPresence presence) {
@@ -61,7 +100,13 @@ public class CollabClient : IDisposable {
         env.productId = this.productId;
         env.roomId = this.roomId;
         env.presence = presence;
-        await this.ws.SendText(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson());
+    }
+
+    public async bool SendPingAsync(long seq) {
+        if (!this.IsConnected()) { return false; }
+        CollabEnvelope env = CollabEnvelope.PingFrame(this.productId, this.roomId, seq);
+        return await this.SendRawTextAsync(env.ToJson());
     }
 
     public async void SendSnapshotAsync(string snapshotJson) {
@@ -73,12 +118,21 @@ public class CollabClient : IDisposable {
         env.roomId = this.roomId;
         env.clientSeq = this.nextSeq;
         env.snapshotJson = snapshotJson == null ? "" : snapshotJson;
-        await this.ws.SendText(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson());
     }
 
     public async CollabEnvelope RecvFrameAsync(int timeoutMs) {
         if (!this.IsConnected()) { return null; }
-        string raw = await this.ws.RecvText(timeoutMs);
+        string raw = "";
+        try {
+            if (this.useTls && this.wss != null) {
+                raw = await this.wss.RecvText();
+            } else if (this.ws != null) {
+                raw = await this.ws.RecvText(timeoutMs);
+            }
+        } catch (Exception) {
+            return null;
+        }
         if (raw == null || raw.Trim() == "") { return null; }
         CollabEnvelope env = CollabEnvelope.FromJson(raw);
         if (env != null && env.revision > this.lastKnownRevision) {
@@ -93,12 +147,24 @@ public class CollabClient : IDisposable {
         env.type = "leave";
         env.productId = this.productId;
         env.roomId = this.roomId;
-        await this.ws.SendText(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson());
+    }
+
+    public void CloseNow() {
+        if (this.ws != null) {
+            this.ws.CloseNow();
+        }
+        if (this.wss != null) {
+            this.wss.CloseNow();
+        }
     }
 
     public async void CloseAsync() {
         if (this.ws != null) {
             await this.ws.Close();
+        }
+        if (this.wss != null) {
+            await this.wss.Close();
         }
     }
 
@@ -106,6 +172,10 @@ public class CollabClient : IDisposable {
         if (this.ws != null) {
             this.ws.Dispose();
             this.ws = null;
+        }
+        if (this.wss != null) {
+            this.wss.Dispose();
+            this.wss = null;
         }
     }
 }

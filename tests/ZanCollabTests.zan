@@ -55,7 +55,7 @@ class ZanCollabTests {
         AssertTrue(gate.Authenticate(freeJwt, "zan_mind", now + 10L, out p2, out err2) && p2 != null && !p2.canWrite && p2.role == "viewer", "community JWT downgraded to viewer when requirePaidForWrite=true");
     }
 
-    static void TestMultiRoomHubAndPersistence() {
+    static void TestMultiRoomHubPingPresenceAndPersistence() {
         long now = 1766000000L;
         string secret = "zan-collab-shared-jwt-secret-0123456789";
         string tmpDir = Path.Combine("/tmp", "zan_collab_test_" + DateTime.GetCurrentUnixMilliseconds().ToString());
@@ -91,6 +91,12 @@ class ZanCollabTests {
         AssertTrue(ack1 != null && ack1.type == "ack" && ack1.revision == 1L && !ack1.duplicate, "op1 assigned revision 1");
         AssertTrue(bc1 != null && bc1.type == "op" && bc1.op != null && bc1.op.opType == "cad.add_line", "op1 broadcast payload preserved");
 
+        // Heartbeat ping returns pong with current revision
+        CollabEnvelope ping = CollabEnvelope.PingFrame("zan_cad", "drawing_01", 7L);
+        hub.HandleFrame("c1", ping.ToJson(), now + 2L, out reply, out bRoom, out bJson);
+        CollabEnvelope pong = CollabEnvelope.FromJson(reply);
+        AssertTrue(pong != null && pong.type == "pong" && pong.clientSeq == 7L && pong.revision == 1L, "ping returns pong with room revision");
+
         // Duplicate clientSeq retry must be idempotent
         hub.HandleFrame("c1", op1.ToJson(), now + 2L, out reply, out bRoom, out bJson);
         CollabEnvelope ackDup = CollabEnvelope.FromJson(reply);
@@ -107,29 +113,44 @@ class ZanCollabTests {
         CollabEnvelope sync2 = CollabEnvelope.FromJson(reply);
         AssertTrue(sync2 != null && sync2.type == "sync" && sync2.revision == 1L && sync2.ops.Count == 1 && sync2.members.Count == 2, "bob catches up op1 and sees 2 members");
 
-        // Simulate server restart: new hub reloads from WAL store
+        // Alice opens second device connection c1b; disconnecting c1 must keep u_alice in room until c1b leaves
+        hub.HandleFrame("c1b", join1.ToJson(), now + 3L, out reply, out bRoom, out bJson);
+        hub.Disconnect("c1", out bRoom, out bJson);
+        CollabEnvelope presStill = CollabEnvelope.FromJson(bJson);
+        AssertTrue(presStill != null && presStill.members.Count == 2, "second connection keeps same user online");
+        hub.Disconnect("c1b", out bRoom, out bJson);
+        CollabEnvelope presLeft = CollabEnvelope.FromJson(bJson);
+        AssertTrue(presLeft != null && presLeft.members.Count == 1, "disconnecting last connection removes user");
+
+        // Rejoin c1 to compact snapshot
+        hub.HandleFrame("c1", join1.ToJson(), now + 4L, out reply, out bRoom, out bJson);
         CollabRoomHub hub2 = new CollabRoomHub(gate, new CollabWalStore(tmpDir));
         CollabRoom reloaded = hub2.GetOrLoadRoom("zan_cad", "drawing_01");
         AssertTrue(reloaded.currentRevision == 1L && reloaded.opLog.Count == 1 && reloaded.opLog[0].opType == "cad.add_line", "WAL persistence restores room after restart");
 
-        // Compact snapshot and reload again
         CollabEnvelope snap = new CollabEnvelope();
         snap.type = "snapshot";
         snap.clientSeq = 2L;
         snap.snapshotJson = "{\"entities\":[{\"id\":\"L1\"}]}";
-        hub.HandleFrame("c1", snap.ToJson(), now + 4L, out reply, out bRoom, out bJson);
+        hub.HandleFrame("c1", snap.ToJson(), now + 5L, out reply, out bRoom, out bJson);
         CollabRoomHub hub3 = new CollabRoomHub(gate, new CollabWalStore(tmpDir));
         CollabRoom afterSnap = hub3.GetOrLoadRoom("zan_cad", "drawing_01");
         AssertTrue(afterSnap.snapshotRevision == 1L && afterSnap.snapshotJson.IndexOf("L1") >= 0 && afterSnap.opLog.Count == 0, "snapshot compaction persists and clears WAL");
 
-        // Path traversal sanitization
+        bool useTls = false;
+        string host = "";
+        int port = 0;
+        string path = "";
+        AssertTrue(CollabLiveSession.ParseWsUrlWithTls("wss" + "://collab.acme.internal/ws", out useTls, out host, out port, out path)
+            && useTls && host == "collab.acme.internal" && port == 443 && path == "/ws", "ParseWsUrlWithTls supports wss:// default 443");
+
         AssertTrue(CollabWalStore.SanitizeSegment("../../etc/passwd").IndexOf("..") < 0, "path traversal sanitized");
         AssertTrue(CollabWalStore.SanitizeSegment("..") == "", "dotdot segment rejected");
     }
 
     static int Main() {
         ZanCollabTests.TestAuthGateAndFailClosed();
-        ZanCollabTests.TestMultiRoomHubAndPersistence();
+        ZanCollabTests.TestMultiRoomHubPingPresenceAndPersistence();
         if (ZanCollabTests.failures > 0) {
             Console.ErrorWriteLine("[Zan.Collab] FAILED: " + ZanCollabTests.failures.ToString() + " assertions");
             return 1;
