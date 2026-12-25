@@ -100,7 +100,7 @@ public class CollabWalStore {
                     found = true;
                 }
             }
-        } catch (Exception) { }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[CollabWalStore] " + catchEx.Message); }
 
         try {
             string walPath = Path.Combine(dir, "ops.wal").Replace("\\", "/");
@@ -119,7 +119,7 @@ public class CollabWalStore {
                     }
                 }
             }
-        } catch (Exception) { }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[CollabWalStore] " + catchEx.Message); }
         return found;
     }
 }

@@ -410,7 +410,7 @@ public class CollabLiveSession : IDisposable {
         Action cb = this.wakeupCallback;
         this.ioLock.ReleaseMutex();
         if (cb != null) {
-            try { cb(); } catch (Exception) { }
+            try { cb(); } catch (Exception catchEx) { Console.ErrorWriteLine("[CollabLiveSession] " + catchEx.Message); }
         }
     }
 
@@ -803,7 +803,8 @@ public class CollabLiveSession : IDisposable {
                     await this.client.LeaveAsync();
                     await this.client.CloseAsync();
                 }
-            } catch (Exception) {
+            } catch (Exception catchEx) {
+                Console.ErrorWriteLine("[CollabLiveSession] " + catchEx.Message);
             }
             this.client.Dispose();
             this.client = null;
