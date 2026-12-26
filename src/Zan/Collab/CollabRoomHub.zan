@@ -5,11 +5,16 @@ namespace Zan.Collab;
 
 // 多产品多房间协同中枢（纯逻辑，零 Socket 耦合）：统一处理 join / op / snapshot / presence / ping / leave 协议帧与断线清理。
 public class CollabRoomHub {
+    private static string[] UserPalette = new string[] {
+        "#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#EF4444", "#14B8A6"
+    };
+
     public CollabAuthGate authGate;
     public CollabWalStore store;
     public Dictionary<string, CollabRoom> rooms;
     public Dictionary<string, CollabPrincipal> connPrincipals;
     public Dictionary<string, string> connRoomKeys;
+    private Dictionary<string, HashSet<string>> roomConnIds;
     public int maxOpPayloadBytes;
 
     public CollabRoomHub(CollabAuthGate authGate, CollabWalStore store) {
@@ -18,6 +23,7 @@ public class CollabRoomHub {
         this.rooms = new Dictionary<string, CollabRoom>();
         this.connPrincipals = new Dictionary<string, CollabPrincipal>();
         this.connRoomKeys = new Dictionary<string, string>();
+        this.roomConnIds = new Dictionary<string, HashSet<string>>();
         this.maxOpPayloadBytes = 1048576;
     }
 
@@ -28,15 +34,35 @@ public class CollabRoomHub {
     }
 
     public static string AssignColorForUser(string userId) {
-        string[] palette = new string[] {
-            "#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#EF4444", "#14B8A6"
-        };
-        if (userId == null || userId == "") { return palette[0]; }
+        if (userId == null || userId == "") { return UserPalette[0]; }
         int h = 0;
         for (int i = 0; i < userId.Length; i = i + 1) {
             h = (h * 31 + (userId[i] & 255)) & 0x7FFFFFFF;
         }
-        return palette[h % palette.Length];
+        return UserPalette[h % UserPalette.Length];
+    }
+
+    void IndexConnRoom(string connId, string roomKey) {
+        string prev = "";
+        if (this.connRoomKeys.TryGetValue(connId, out prev) && prev != "" && prev != roomKey) {
+            this.RemoveConnRoomIndex(connId, prev);
+        }
+        this.connRoomKeys[connId] = roomKey;
+        HashSet<string> set = null;
+        if (!this.roomConnIds.TryGetValue(roomKey, out set) || set == null) {
+            set = new HashSet<string>();
+            this.roomConnIds[roomKey] = set;
+        }
+        set.Add(connId);
+    }
+
+    void RemoveConnRoomIndex(string connId, string roomKey) {
+        if (roomKey == "") { return; }
+        HashSet<string> set = null;
+        if (this.roomConnIds.TryGetValue(roomKey, out set) && set != null) {
+            set.Remove(connId);
+            if (set.Count() == 0) { this.roomConnIds.Remove(roomKey); }
+        }
     }
 
     public CollabRoom GetOrLoadRoom(string productId, string roomId) {
@@ -109,7 +135,7 @@ public class CollabRoomHub {
             CollabRoom room = this.GetOrLoadRoom(req.productId, req.roomId);
             string roomKey = CollabRoomHub.MakeRoomKey(req.productId, req.roomId);
             this.connPrincipals[connId] = principal;
-            this.connRoomKeys[connId] = roomKey;
+            this.IndexConnRoom(connId, roomKey);
 
             CollabPresence pres = req.presence != null ? req.presence : new CollabPresence();
             pres.userId = principal.userId;
@@ -216,14 +242,15 @@ public class CollabRoomHub {
         bool hasRoom = this.connRoomKeys.TryGetValue(connId, out roomKey);
         this.connPrincipals.Remove(connId);
         this.connRoomKeys.Remove(connId);
+        if (hasRoom && roomKey != "") { this.RemoveConnRoomIndex(connId, roomKey); }
         if (!hasPrincipal || !hasRoom || cur == null || roomKey == "") { return; }
         CollabRoom room = null;
         if (!this.rooms.TryGetValue(roomKey, out room) || room == null) { return; }
-        // 若同一用户还有其他活跃连接在同一房间，不提前移除其在线状态
+        // 若同一用户还有其他活跃连接在同一房间，不提前移除其在线状态（O(房间内连接数)）
         bool stillInRoom = false;
-        foreach (string otherCid in this.connRoomKeys) {
-            string otherRoom = "";
-            if (this.connRoomKeys.TryGetValue(otherCid, out otherRoom) && otherRoom == roomKey) {
+        HashSet<string> roomPeers = null;
+        if (this.roomConnIds.TryGetValue(roomKey, out roomPeers) && roomPeers != null) {
+            foreach (string otherCid in roomPeers) {
                 CollabPrincipal otherP = null;
                 if (this.connPrincipals.TryGetValue(otherCid, out otherP) && otherP != null && otherP.userId == cur.userId) {
                     stillInRoom = true;
