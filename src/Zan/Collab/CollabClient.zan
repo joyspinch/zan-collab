@@ -7,8 +7,8 @@ namespace Zan.Collab;
 
 // 可复用的通用协同 WebSocket / WSS 客户端：支持明文 ws:// 与加密 wss:// 双协议传输。
 public class CollabClient : IDisposable {
-    public WebSocketClient ws;
-    public WssClient wss;
+    public WebSocketClient? ws;
+    public WssClient? wss;
     public bool useTls;
     public string productId;
     public string roomId;
@@ -27,9 +27,9 @@ public class CollabClient : IDisposable {
 
     public bool IsConnected() {
         if (this.useTls) {
-            return this.wss != null && this.wss.IsConnected();
+            return this.wss != null && this.wss!.IsConnected();
         }
-        return this.ws != null && this.ws.IsConnected();
+        return this.ws != null && this.ws!.IsConnected();
     }
 
     public async bool ConnectAsync(string host, int port, string path) {
@@ -47,16 +47,16 @@ public class CollabClient : IDisposable {
         return this.IsConnected();
     }
 
-    public async bool SendRawTextAsync(string text) {
+    public async bool SendRawTextAsync(string? text) {
         if (text == null || !this.IsConnected()) { return false; }
         try {
             if (this.useTls && this.wss != null) {
-                await this.wss.SendText(text);
-                return this.wss.IsConnected();
+                await this.wss!.SendText(text);
+                return this.wss!.IsConnected();
             }
             if (this.ws != null) {
-                await this.ws.SendText(text);
-                return this.ws.IsConnected();
+                await this.ws!.SendText(text);
+                return this.ws!.IsConnected();
             }
         } catch (Exception) {
             return false;
@@ -103,7 +103,7 @@ public class CollabClient : IDisposable {
         env.clientSeq = seq;
         env.opType = opType == null ? "" : opType.Trim();
         env.payloadJson = payloadJson == null ? "{}" : payloadJson;
-        return await this.SendRawTextAsync(env.ToJson());
+        return await this.SendRawTextAsync(env.ToJson!());
     }
 
     public async void SendPresenceAsync(CollabPresence presence) {
@@ -113,13 +113,13 @@ public class CollabClient : IDisposable {
         env.productId = this.productId;
         env.roomId = this.roomId;
         env.presence = presence;
-        bool _ok = await this.SendRawTextAsync(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson!());
     }
 
     public async bool SendPingAsync(long seq) {
         if (!this.IsConnected()) { return false; }
         CollabEnvelope env = CollabEnvelope.PingFrame(this.productId, this.roomId, seq);
-        return await this.SendRawTextAsync(env.ToJson());
+        return await this.SendRawTextAsync(env.ToJson!());
     }
 
     public async void SendSnapshotAsync(string snapshotJson) {
@@ -131,23 +131,23 @@ public class CollabClient : IDisposable {
         env.roomId = this.roomId;
         env.clientSeq = this.nextSeq;
         env.snapshotJson = snapshotJson == null ? "" : snapshotJson;
-        bool _ok = await this.SendRawTextAsync(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson!());
     }
 
-    public async CollabEnvelope RecvFrameAsync(int timeoutMs) {
+    public async CollabEnvelope? RecvFrameAsync(int timeoutMs) {
         if (!this.IsConnected()) { return null; }
         string raw = "";
         try {
             if (this.useTls && this.wss != null) {
-                raw = await this.wss.RecvText();
+                raw = await this.wss!.RecvText();
             } else if (this.ws != null) {
-                raw = await this.ws.RecvText(timeoutMs);
+                raw = await this.ws!.RecvText(timeoutMs);
             }
         } catch (Exception) {
             return null;
         }
         if (raw == null || raw.Trim() == "") { return null; }
-        CollabEnvelope env = CollabEnvelope.FromJson(raw);
+        CollabEnvelope? env = CollabEnvelope.FromJson(raw);
         if (env != null && env.revision > this.lastKnownRevision) {
             this.lastKnownRevision = env.revision;
         }
@@ -160,34 +160,34 @@ public class CollabClient : IDisposable {
         env.type = "leave";
         env.productId = this.productId;
         env.roomId = this.roomId;
-        bool _ok = await this.SendRawTextAsync(env.ToJson());
+        bool _ok = await this.SendRawTextAsync(env.ToJson!());
     }
 
     public void CloseNow() {
         if (this.ws != null) {
-            this.ws.CloseNow();
+            this.ws!.CloseNow();
         }
         if (this.wss != null) {
-            this.wss.CloseNow();
+            this.wss!.CloseNow();
         }
     }
 
     public async void CloseAsync() {
         if (this.ws != null) {
-            await this.ws.Close();
+            await this.ws!.Close();
         }
         if (this.wss != null) {
-            await this.wss.Close();
+            await this.wss!.Close();
         }
     }
 
     public void Dispose() {
         if (this.ws != null) {
-            this.ws.Dispose();
+            this.ws!.Dispose();
             this.ws = null;
         }
         if (this.wss != null) {
-            this.wss.Dispose();
+            this.wss!.Dispose();
             this.wss = null;
         }
     }

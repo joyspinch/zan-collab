@@ -62,11 +62,11 @@ public class CollabOp {
         return Json.TryDeserialize<T>(this.payloadJson == null ? "" : this.payloadJson, out value);
     }
 
-    public JsonDoc PayloadDoc() {
+    public JsonDoc? PayloadDoc() {
         return JsonDoc.Parse(this.payloadJson == null || this.payloadJson == "" ? "{}" : this.payloadJson);
     }
 
-    public static CollabOp FromDoc(JsonDoc doc, int slot) {
+    public static CollabOp? FromDoc(JsonDoc doc, int slot) {
         if (doc == null || slot < 0 || doc.KindAt(slot) != 5) { return null; }
         CollabOp op = new CollabOp();
         op.revision = doc.Long(slot, "revision", 0L);
@@ -81,7 +81,7 @@ public class CollabOp {
         return op;
     }
 
-    public static CollabOp FromJson(string raw) {
+    public static CollabOp? FromJson(string raw) {
         if (raw == null || raw.Trim() == "") { return null; }
         try {
             return JsonDoc.ParseScoped<CollabOp>(raw, doc => CollabOp.FromDoc(doc, doc.root));

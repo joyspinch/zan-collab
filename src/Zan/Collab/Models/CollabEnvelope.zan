@@ -17,9 +17,9 @@ public class CollabEnvelope {
     public string opType;
     public string payloadJson;
     public string snapshotJson;
-    public CollabOp op;
+    public CollabOp? op;
     public List<CollabOp> ops;
-    public CollabPresence presence;
+    public CollabPresence? presence;
     public List<CollabPresence> members;
     public string errorCode;
     public string errorMessage;
@@ -111,7 +111,7 @@ public class CollabEnvelope {
     }
 
     public static CollabEnvelope PresenceBroadcastFrame(string productId, string roomId,
-        CollabPresence presence, List<CollabPresence> members) {
+        CollabPresence? presence, List<CollabPresence> members) {
         CollabEnvelope e = new CollabEnvelope();
         e.type = "presence";
         e.productId = productId == null ? "" : productId;
@@ -121,7 +121,7 @@ public class CollabEnvelope {
         return e;
     }
 
-    public string ToJson() {
+    public string? ToJson() {
         JsonWriter w = new JsonWriter();
         w.Obj().Set("type", this.type == null ? "" : this.type);
         if (this.productId != null && this.productId != "") { w.Set("productId", this.productId); }
@@ -136,7 +136,7 @@ public class CollabEnvelope {
         if (this.snapshotJson != null && this.snapshotJson != "") { w.Set("snapshotJson", this.snapshotJson); }
         if (this.op != null) {
             w.WritePropertyName("op");
-            this.op.WriteJson(w);
+            this.op!.WriteJson(w);
         }
         if (this.ops != null && this.ops.Count > 0) {
             w.Arr("ops");
@@ -147,7 +147,7 @@ public class CollabEnvelope {
         }
         if (this.presence != null) {
             w.WritePropertyName("presence");
-            this.presence.WriteJson(w);
+            this.presence!.WriteJson(w);
         }
         if (this.members != null && this.members.Count > 0) {
             w.Arr("members");
@@ -161,7 +161,7 @@ public class CollabEnvelope {
         return w.EndObj().ToJson();
     }
 
-    public static CollabEnvelope FromJson(string raw) {
+    public static CollabEnvelope? FromJson(string raw) {
         if (raw == null || raw.Trim() == "") { return null; }
         try {
             return JsonDoc.ParseScoped<CollabEnvelope>(raw, doc => {
@@ -188,7 +188,7 @@ public class CollabEnvelope {
                     int n = doc.Count(opsSlot);
                     int c = doc.FirstChild(opsSlot);
                     for (int i = 0; i < n && c >= 0; i = i + 1) {
-                        CollabOp item = CollabOp.FromDoc(doc, c);
+                        CollabOp? item = CollabOp.FromDoc(doc, c);
                         if (item != null) { e.ops.Add(item); }
                         c = doc.NextSibling(c);
                     }
@@ -202,7 +202,7 @@ public class CollabEnvelope {
                     int m = doc.Count(memSlot);
                     int c = doc.FirstChild(memSlot);
                     for (int i = 0; i < m && c >= 0; i = i + 1) {
-                        CollabPresence mp = CollabPresence.FromDoc(doc, c);
+                        CollabPresence? mp = CollabPresence.FromDoc(doc, c);
                         if (mp != null) { e.members.Add(mp); }
                         c = doc.NextSibling(c);
                     }

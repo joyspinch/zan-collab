@@ -111,7 +111,7 @@ public class CollabWalStore {
                     for (int i = 0; i < lines.Count; i = i + 1) {
                         string ln = lines[i].Trim();
                         if (ln == "") { continue; }
-                        CollabOp op = CollabOp.FromJson(ln);
+                        CollabOp? op = CollabOp.FromJson(ln);
                         if (op != null && op.revision > snapshotRevision) {
                             ops.Add(op);
                             found = true;

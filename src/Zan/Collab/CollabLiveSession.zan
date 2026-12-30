@@ -30,7 +30,7 @@ public class CollabLiveSession : IDisposable {
     public const int StateReconnecting = 3;
     public const int StateAuthError = 4;
 
-    public CollabClient client;
+    public CollabClient? client;
     public string productId;
     public string roomId;
     public string serverUrl;
@@ -56,10 +56,10 @@ public class CollabLiveSession : IDisposable {
     private int reconnectAttempts;
     private int pongCount;
     private Queue<CollabQueuedOutboundOp> outboundOps;
-    private CollabPresence pendingPresence;
+    private CollabPresence? pendingPresence;
     private Queue<CollabEnvelope> inboundFrames;
-    private CollabClient bgActiveClient;
-    private Action wakeupCallback;
+    private CollabClient? bgActiveClient;
+    private Action? wakeupCallback;
 
     public CollabLiveSession(string productId, string roomId) {
         this.productId = productId == null ? "" : productId.Trim().ToLower();
@@ -102,7 +102,7 @@ public class CollabLiveSession : IDisposable {
         if (bg) {
             return st == CollabLiveSession.StateLive;
         }
-        return this.joined && this.client != null && this.client.IsConnected();
+        return this.joined && this.client != null && this.client!.IsConnected();
     }
 
     public bool IsActiveOrReconnecting() {
@@ -217,7 +217,7 @@ public class CollabLiveSession : IDisposable {
         string cleanPayload = (payloadJson == null || payloadJson == "") ? "{}" : payloadJson;
 
         this.ioLock.WaitOne();
-        if (!this.bgRunning && !(this.joined && this.client != null && this.client.IsConnected())) {
+        if (!this.bgRunning && !(this.joined && this.client != null && this.client!.IsConnected())) {
             this.ioLock.ReleaseMutex();
             return 0L;
         }
@@ -359,7 +359,7 @@ public class CollabLiveSession : IDisposable {
                 return "协同连接已停止：" + (err != "" ? err : "鉴权未通过");
             }
         }
-        if (this.joined && this.client != null && this.client.IsConnected()) {
+        if (this.joined && this.client != null && this.client!.IsConnected()) {
             return "已连接 · 房间 " + this.roomId + " · 在线 " + Convert.ToString(this.memberCount)
                 + " 人 · 版本 r" + Convert.ToString(this.revision);
         }
@@ -370,7 +370,7 @@ public class CollabLiveSession : IDisposable {
     }
 
     public void StopBackground() {
-        CollabClient active = null;
+        CollabClient? active = null;
         this.ioLock.WaitOne();
         bool wasRunning = this.bgRunning || !this.workerExited;
         this.stopRequested = true;
@@ -407,7 +407,7 @@ public class CollabLiveSession : IDisposable {
 
     void FireWakeup() {
         this.ioLock.WaitOne();
-        Action cb = this.wakeupCallback;
+        Action? cb = this.wakeupCallback;
         this.ioLock.ReleaseMutex();
         if (cb != null) {
             try { cb(); } catch (Exception catchEx) { Console.ErrorWriteLine("[CollabLiveSession] " + catchEx.Message); }
@@ -443,8 +443,8 @@ public class CollabLiveSession : IDisposable {
         long lastPingMs = pingBaselineMs;
         long pingSeq = 0L;
         while (!this.ShouldStopBg() && cli != null && cli.IsConnected()) {
-            CollabQueuedOutboundOp nextOp = null;
-            CollabPresence nextPres = null;
+            CollabQueuedOutboundOp? nextOp = null;
+            CollabPresence? nextPres = null;
             bool activeMatch = false;
 
             this.ioLock.WaitOne();
@@ -553,7 +553,7 @@ public class CollabLiveSession : IDisposable {
                 this.ioLock.ReleaseMutex();
 
                 await cli.JoinAsync(jwt, knownRev);
-                CollabEnvelope first = await cli.RecvFrameAsync(3500);
+                CollabEnvelope? first = await cli.RecvFrameAsync(3500);
                 if (this.ShouldStopBg()) {
                     cli.Dispose();
                     break;
@@ -607,7 +607,7 @@ public class CollabLiveSession : IDisposable {
                     long sendTask = Task.Spawn(this.BackgroundSendLoopAsync(cli, lastRecvOrPongMs));
                     try {
                         while (!this.ShouldStopBg() && cli.IsConnected()) {
-                            CollabEnvelope env = await cli.RecvFrameAsync(150);
+                            CollabEnvelope? env = await cli.RecvFrameAsync(150);
                             long nowMs = Environment.TickCount64;
                             if (env != null) {
                                 lastRecvOrPongMs = nowMs;
@@ -697,30 +697,30 @@ public class CollabLiveSession : IDisposable {
         CollabLiveSession.ParseWsUrlWithTls(this.serverUrl, out useTls, out host, out port, out path);
 
         if (this.client != null) {
-            this.client.Dispose();
+            this.client!.Dispose();
             this.client = null;
         }
 
         this.client = new CollabClient(this.productId, this.roomId);
         bool ok = false;
         try {
-            ok = await this.client.ConnectWithTlsAsync(host, port, path, useTls);
+            ok = await this.client!.ConnectWithTlsAsync(host, port, path, useTls);
         } catch (Exception ex) {
             this.lastError = "无法连接协同服务 (" + host + ":" + Convert.ToString(port) + "): " + ex.Message;
-            this.client.Dispose();
+            this.client!.Dispose();
             this.client = null;
             return false;
         }
         if (!ok) {
             this.lastError = "无法连接协同服务 (" + host + ":" + Convert.ToString(port) + ")";
-            this.client.Dispose();
+            this.client!.Dispose();
             this.client = null;
             return false;
         }
 
-        await this.client.JoinAsync(bearerJwt.Trim(), sinceRevision);
+        await this.client!.JoinAsync(bearerJwt.Trim(), sinceRevision);
 
-        CollabEnvelope first = await this.client.RecvFrameAsync(2000);
+        CollabEnvelope? first = await this.client!.RecvFrameAsync(2000);
         if (first == null) {
             this.lastError = "协同服务握手超时";
             await this.DisconnectAsync();
@@ -763,7 +763,7 @@ public class CollabLiveSession : IDisposable {
             return this.EnqueueOp(opType, payloadJson);
         }
         if (!this.IsLive()) { return 0L; }
-        return await this.client.SendOpAsync(opType, payloadJson);
+        return await this.client!.SendOpAsync(opType, payloadJson);
     }
 
     public async long SendOpAsync<T>(string opType, T payload) {
@@ -779,7 +779,7 @@ public class CollabLiveSession : IDisposable {
         int limit = maxFrames > 0 ? maxFrames : 8;
         int wait = timeoutMs > 0 ? timeoutMs : 15;
         for (int i = 0; i < limit; i = i + 1) {
-            CollabEnvelope env = await this.client.RecvFrameAsync(i == 0 ? wait : 2);
+            CollabEnvelope? env = await this.client!.RecvFrameAsync(i == 0 ? wait : 2);
             if (env == null) { break; }
             if (env.revision > this.revision) { this.revision = env.revision; }
             if (env.members != null && env.members.Count > 0) {
@@ -799,14 +799,14 @@ public class CollabLiveSession : IDisposable {
         this.joined = false;
         if (this.client != null) {
             try {
-                if (this.client.IsConnected()) {
-                    await this.client.LeaveAsync();
-                    await this.client.CloseAsync();
+                if (this.client!.IsConnected()) {
+                    await this.client!.LeaveAsync();
+                    await this.client!.CloseAsync();
                 }
             } catch (Exception catchEx) {
                 Console.ErrorWriteLine("[CollabLiveSession] " + catchEx.Message);
             }
-            this.client.Dispose();
+            this.client!.Dispose();
             this.client = null;
         }
     }
@@ -815,7 +815,7 @@ public class CollabLiveSession : IDisposable {
         this.StopBackground();
         this.joined = false;
         if (this.client != null) {
-            this.client.Dispose();
+            this.client!.Dispose();
             this.client = null;
         }
     }

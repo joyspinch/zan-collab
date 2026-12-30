@@ -126,7 +126,7 @@ public class CollabRoom {
         this.CompactSnapshot((object)snapshot == null ? "" : Json.Serialize<T>(snapshot));
     }
 
-    public void UpdatePresence(CollabPresence presence) {
+    public void UpdatePresence(CollabPresence? presence) {
         if (presence == null || presence.userId == null || presence.userId.Trim() == "") { return; }
         this.members[presence.userId.Trim()] = presence;
     }
@@ -139,7 +139,7 @@ public class CollabRoom {
     public List<CollabPresence> MemberList() {
         List<CollabPresence> list = new List<CollabPresence>(this.members.Count);
         foreach (string mk in this.members) {
-            CollabPresence p = null;
+            CollabPresence p;
             if (this.members.TryGetValue(mk, out p) && p != null) {
                 list.Add(p);
             }

@@ -7,7 +7,7 @@ namespace Zan.Collab;
 // 协同接入鉴权门卫：默认 fail-closed，直接复用 Zan.Account.AccountJwtBridge 校验 HS256 / RS256 令牌与 productId 受众。
 public class CollabAuthGate {
     public string jwtSecret;
-    public RsaKey rsaPublicKey;
+    public RsaKey? rsaPublicKey;
     public string staticToken;
     public bool allowAnonymous;
     public bool requirePaidForWrite;

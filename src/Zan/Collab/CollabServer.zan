@@ -37,7 +37,7 @@ public class CollabServer : IDisposable {
         this.UnbindConnRoomLocked(cid);
         if (roomKey == "") { return; }
         this.connRooms[cid] = roomKey;
-        HashSet<string> set = null;
+        HashSet<string> set;
         if (!this.roomConns.TryGetValue(roomKey, out set) || set == null) {
             set = new HashSet<string>();
             this.roomConns[roomKey] = set;
@@ -50,7 +50,7 @@ public class CollabServer : IDisposable {
         if (!this.connRooms.TryGetValue(cid, out prev)) { return; }
         this.connRooms.Remove(cid);
         if (prev == "") { return; }
-        HashSet<string> set = null;
+        HashSet<string> set;
         if (this.roomConns.TryGetValue(prev, out set) && set != null) {
             set.Remove(cid);
             if (set.Count() == 0) { this.roomConns.Remove(prev); }
@@ -60,11 +60,11 @@ public class CollabServer : IDisposable {
     List<WebSocketConnection> CollectPeersLocked(string bRoom, string excludeCid) {
         List<WebSocketConnection> targets = new List<WebSocketConnection>();
         if (bRoom == "") { return targets; }
-        HashSet<string> set = null;
+        HashSet<string> set;
         if (!this.roomConns.TryGetValue(bRoom, out set) || set == null) { return targets; }
         foreach (string otherId in set) {
             if (excludeCid != "" && otherId == excludeCid) { continue; }
-            WebSocketConnection peer = null;
+            WebSocketConnection peer;
             if (this.activeConns.TryGetValue(otherId, out peer) && peer != null && peer.connected) {
                 targets.Add(peer);
             }
@@ -72,9 +72,9 @@ public class CollabServer : IDisposable {
         return targets;
     }
 
-    static async void BroadcastAsync(List<WebSocketConnection> targets, string msg) {
-        if (msg == "" || targets.Count == 0) { return; }
-        for (int i = 0; i < targets.Count; i = i + 1) {
+    static async void BroadcastAsync(List<WebSocketConnection>? targets, string msg) {
+        if (msg == "" || targets!.Count == 0) { return; }
+        for (int i = 0; i < targets!.Count; i = i + 1) {
             try {
                 int _sent = await targets[i].SendAsync(msg);
             } catch (Exception catchEx) { Console.ErrorWriteLine("[CollabServer] " + catchEx.Message); }
@@ -96,7 +96,7 @@ public class CollabServer : IDisposable {
         string reply = "";
         string bRoom = "";
         string bMsg = "";
-        List<WebSocketConnection> targets = null;
+        List<WebSocketConnection>? targets = null;
 
         lock (this.stateLock) {
             this.hub.HandleFrame(cid, message, nowUnix, out reply, out bRoom, out bMsg);
@@ -118,7 +118,7 @@ public class CollabServer : IDisposable {
         if (cid == "") { return; }
         string bRoom = "";
         string bMsg = "";
-        List<WebSocketConnection> targets = null;
+        List<WebSocketConnection>? targets = null;
 
         lock (this.stateLock) {
             this.hub.Disconnect(cid, out bRoom, out bMsg);
@@ -127,7 +127,7 @@ public class CollabServer : IDisposable {
             targets = bMsg != "" ? this.CollectPeersLocked(bRoom, "") : new List<WebSocketConnection>();
         }
 
-        await CollabServer.BroadcastAsync(targets, bMsg);
+        await CollabServer.BroadcastAsync(targets!, bMsg);
     }
 
     public async void StartAsync() {

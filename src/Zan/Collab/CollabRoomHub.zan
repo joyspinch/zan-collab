@@ -48,7 +48,7 @@ public class CollabRoomHub {
             this.RemoveConnRoomIndex(connId, prev);
         }
         this.connRoomKeys[connId] = roomKey;
-        HashSet<string> set = null;
+        HashSet<string> set;
         if (!this.roomConnIds.TryGetValue(roomKey, out set) || set == null) {
             set = new HashSet<string>();
             this.roomConnIds[roomKey] = set;
@@ -58,7 +58,7 @@ public class CollabRoomHub {
 
     void RemoveConnRoomIndex(string connId, string roomKey) {
         if (roomKey == "") { return; }
-        HashSet<string> set = null;
+        HashSet<string> set;
         if (this.roomConnIds.TryGetValue(roomKey, out set) && set != null) {
             set.Remove(connId);
             if (set.Count() == 0) { this.roomConnIds.Remove(roomKey); }
@@ -67,7 +67,7 @@ public class CollabRoomHub {
 
     public CollabRoom GetOrLoadRoom(string productId, string roomId) {
         string key = CollabRoomHub.MakeRoomKey(productId, roomId);
-        CollabRoom room = null;
+        CollabRoom room;
         if (this.rooms.TryGetValue(key, out room) && room != null) {
             return room;
         }
@@ -75,7 +75,7 @@ public class CollabRoomHub {
         if (this.store != null) {
             long snapRev = 0L;
             string snapJson = "";
-            List<CollabOp> ops = null;
+            List<CollabOp> ops;
             if (this.store.LoadRoom(productId, roomId, out snapRev, out snapJson, out ops)) {
                 room.Restore(snapRev, snapJson, ops);
             }
@@ -94,7 +94,7 @@ public class CollabRoomHub {
         broadcastRoomKey = "";
         broadcastJson = "";
 
-        CollabEnvelope req = CollabEnvelope.FromJson(rawJson);
+        CollabEnvelope? req = CollabEnvelope.FromJson(rawJson);
         if (req == null || req.type == "") {
             replyJson = CollabEnvelope.ErrorFrame("bad_frame", "无效的协同协议 JSON 帧").ToJson();
             return;
@@ -102,14 +102,15 @@ public class CollabRoomHub {
 
         if (req.type == "ping") {
             string pKey = "";
-            CollabRoom pRoom = null;
+            CollabRoom? pRoom = null;
             if (this.connRoomKeys.TryGetValue(connId, out pKey) && pKey != "") {
-                this.rooms.TryGetValue(pKey, out pRoom);
+                CollabRoom pRoomTmp;
+                if (this.rooms.TryGetValue(pKey, out pRoomTmp)) { pRoom = pRoomTmp; }
             }
             if (pRoom != null) {
-                CollabPrincipal pCur = null;
+                CollabPrincipal pCur;
                 if (this.connPrincipals.TryGetValue(connId, out pCur) && pCur != null) {
-                    CollabPresence existingPres = null;
+                    CollabPresence existingPres;
                     if (pRoom.members.TryGetValue(pCur.userId, out existingPres) && existingPres != null) {
                         existingPres.updatedUnix = nowUnix;
                     }
@@ -126,7 +127,7 @@ public class CollabRoomHub {
                 replyJson = CollabEnvelope.ErrorFrame("missing_room", "join 帧缺少 productId 或 roomId").ToJson();
                 return;
             }
-            CollabPrincipal principal = null;
+            CollabPrincipal principal;
             string authErr = "";
             if (!this.authGate.Authenticate(req.token, req.productId, nowUnix, out principal, out authErr)) {
                 replyJson = CollabEnvelope.ErrorFrame("unauthorized", authErr != "" ? authErr : "鉴权失败").ToJson();
@@ -137,14 +138,14 @@ public class CollabRoomHub {
             this.connPrincipals[connId] = principal;
             this.IndexConnRoom(connId, roomKey);
 
-            CollabPresence pres = req.presence != null ? req.presence : new CollabPresence();
-            pres.userId = principal.userId;
-            pres.displayName = principal.displayName;
-            pres.role = principal.role;
-            if (pres.colorHex == null || pres.colorHex == "" || pres.colorHex == "#3B82F6") {
-                pres.colorHex = CollabRoomHub.AssignColorForUser(principal.userId);
+            CollabPresence? pres = req.presence != null ? req.presence : new CollabPresence();
+            pres!.userId = principal.userId;
+            pres!.displayName = principal.displayName;
+            pres!.role = principal.role;
+            if (pres!.colorHex == null || pres!.colorHex == "" || pres!.colorHex == "#3B82F6") {
+                pres!.colorHex = CollabRoomHub.AssignColorForUser(principal.userId);
             }
-            pres.updatedUnix = nowUnix;
+            pres!.updatedUnix = nowUnix;
             room.UpdatePresence(pres);
 
             string snapOut = req.sinceRevision <= room.snapshotRevision ? room.snapshotJson : "";
@@ -152,18 +153,18 @@ public class CollabRoomHub {
             List<CollabPresence> members = room.MemberList();
             replyJson = CollabEnvelope.SyncFrame(room.productId, room.roomId, room.currentRevision, snapOut, pendingOps, members).ToJson();
             broadcastRoomKey = roomKey;
-            broadcastJson = CollabEnvelope.PresenceBroadcastFrame(room.productId, room.roomId, pres, members).ToJson();
+            broadcastJson = CollabEnvelope.PresenceBroadcastFrame(room.productId, room.roomId, pres!, members).ToJson();
             return;
         }
 
-        CollabPrincipal cur = null;
+        CollabPrincipal cur;
         string boundRoomKey = "";
         if (!this.connPrincipals.TryGetValue(connId, out cur) || cur == null
             || !this.connRoomKeys.TryGetValue(connId, out boundRoomKey) || boundRoomKey == "") {
             replyJson = CollabEnvelope.ErrorFrame("not_joined", "连接尚未加入任何协同房间").ToJson();
             return;
         }
-        CollabRoom boundRoom = null;
+        CollabRoom boundRoom;
         if (!this.rooms.TryGetValue(boundRoomKey, out boundRoom) || boundRoom == null) {
             replyJson = CollabEnvelope.ErrorFrame("room_missing", "目标协同房间不存在").ToJson();
             return;
@@ -179,7 +180,7 @@ public class CollabRoomHub {
                 replyJson = CollabEnvelope.ErrorFrame("payload_too_large", "协同操作载荷超过大小上限").ToJson();
                 return;
             }
-            CollabOp assigned = null;
+            CollabOp assigned;
             bool dup = false;
             if (!boundRoom.ApplyOp(cur, req.clientSeq, req.opType, payload, nowUnix, out assigned, out dup)) {
                 replyJson = CollabEnvelope.ErrorFrame("apply_failed", "应用协同操作失败").ToJson();
@@ -210,17 +211,17 @@ public class CollabRoomHub {
         }
 
         if (req.type == "presence") {
-            CollabPresence p = req.presence != null ? req.presence : new CollabPresence();
-            p.userId = cur.userId;
-            p.displayName = cur.displayName;
-            p.role = cur.role;
-            if (p.colorHex == null || p.colorHex == "") {
-                p.colorHex = CollabRoomHub.AssignColorForUser(cur.userId);
+            CollabPresence? p = req.presence != null ? req.presence : new CollabPresence();
+            p!.userId = cur.userId;
+            p!.displayName = cur.displayName;
+            p!.role = cur.role;
+            if (p!.colorHex == null || p!.colorHex == "") {
+                p!.colorHex = CollabRoomHub.AssignColorForUser(cur.userId);
             }
-            p.updatedUnix = nowUnix;
-            boundRoom.UpdatePresence(p);
+            p!.updatedUnix = nowUnix;
+            boundRoom.UpdatePresence(p!);
             broadcastRoomKey = boundRoomKey;
-            broadcastJson = CollabEnvelope.PresenceBroadcastFrame(boundRoom.productId, boundRoom.roomId, p, boundRoom.MemberList()).ToJson();
+            broadcastJson = CollabEnvelope.PresenceBroadcastFrame(boundRoom.productId, boundRoom.roomId, p!, boundRoom.MemberList()).ToJson();
             return;
         }
 
@@ -236,7 +237,7 @@ public class CollabRoomHub {
     public void Disconnect(string connId, out string broadcastRoomKey, out string broadcastJson) {
         broadcastRoomKey = "";
         broadcastJson = "";
-        CollabPrincipal cur = null;
+        CollabPrincipal cur;
         string roomKey = "";
         bool hasPrincipal = this.connPrincipals.TryGetValue(connId, out cur);
         bool hasRoom = this.connRoomKeys.TryGetValue(connId, out roomKey);
@@ -244,14 +245,14 @@ public class CollabRoomHub {
         this.connRoomKeys.Remove(connId);
         if (hasRoom && roomKey != "") { this.RemoveConnRoomIndex(connId, roomKey); }
         if (!hasPrincipal || !hasRoom || cur == null || roomKey == "") { return; }
-        CollabRoom room = null;
+        CollabRoom room;
         if (!this.rooms.TryGetValue(roomKey, out room) || room == null) { return; }
         // 若同一用户还有其他活跃连接在同一房间，不提前移除其在线状态（O(房间内连接数)）
         bool stillInRoom = false;
-        HashSet<string> roomPeers = null;
+        HashSet<string> roomPeers;
         if (this.roomConnIds.TryGetValue(roomKey, out roomPeers) && roomPeers != null) {
             foreach (string otherCid in roomPeers) {
-                CollabPrincipal otherP = null;
+                CollabPrincipal otherP;
                 if (this.connPrincipals.TryGetValue(otherCid, out otherP) && otherP != null && otherP.userId == cur.userId) {
                     stillInRoom = true;
                     break;

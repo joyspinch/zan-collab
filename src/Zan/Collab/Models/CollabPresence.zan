@@ -35,7 +35,7 @@ public class CollabPresence {
             .EndObj();
     }
 
-    public static CollabPresence FromDoc(JsonDoc doc, int slot) {
+    public static CollabPresence? FromDoc(JsonDoc doc, int slot) {
         if (doc == null || slot < 0 || doc.KindAt(slot) != 5) { return null; }
         CollabPresence p = new CollabPresence();
         p.userId = doc.Str(slot, "userId", "").Trim();
